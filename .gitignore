@@ -1,11 +1,9 @@
 node_modules/
-.env
-.env.*
-!.env.example
-auth_info_baileys/
-sessions/
+auth/
 data/
+.env
 *.log
-npm-debug.log*
+bot.log
+test/.tmp-data/
+__pycache__/
 .DS_Store
-coverage/

@@ -1,202 +1,167 @@
-// The Channel section: WhatsApp channel (newsletter) management — follow,
-// unfollow, list, post, react and session overview — on top of the Baileys
-// newsletter APIs.
-import { unicodeBox, withPoweredFooter } from "../lib/api-client.js";
-
-const CHANNEL_LINK = /(?:https?:\/\/)?(?:www\.)?whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/i;
-
-function inviteCode(value) {
-  const match = String(value || "").trim().match(CHANNEL_LINK);
-  if (!match) throw new Error("Send a channel link like https://whatsapp.com/channel/0029VaBcDeFgHi");
-  return match[1];
+function extractChannelCode(input) {
+  const match = String(input || "").match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/);
+  return match ? match[1] : "";
 }
 
-function newsletterJids(sock) {
-  const chats = sock?.chats;
-  const jids = [];
-  if (chats && typeof chats.forEach === "function") {
-    chats.forEach((chat, key) => jids.push(String(key)));
-  } else if (chats && typeof chats === "object") {
-    jids.push(...Object.keys(chats));
-  }
-  return [...new Set(jids.filter(jid => jid.endsWith("@newsletter")))];
-}
-
-async function resolveNewsletter(ctx, value, label = "channel") {
-  const code = inviteCode(value);
+async function resolveChannel(ctx, input) {
+  let code = extractChannelCode(input);
+  if (!code) code = String(input || "").trim();
+  if (!code) throw new Error("send a channel link like https://whatsapp.com/channel/0029Va…");
+  if (code.endsWith("@newsletter")) return { jid: code, name: "channel" };
   const meta = await ctx.sock.newsletterMetadata("invite", code);
-  if (!meta?.id) throw new Error("WhatsApp did not recognise that " + label + " link.");
-  return meta;
+  if (!meta?.id) throw new Error("I could not resolve that channel link");
+  const name = meta?.thread_metadata?.name?.text || meta?.name || "channel";
+  return { jid: meta.id, name };
 }
 
-function channelLine(meta) {
-  const name = String(meta?.name || meta?.thread?.name || "Unnamed channel").slice(0, 60);
-  const followers = meta?.thread?.subscribersCount ?? meta?.subscribersCount;
-  return [
-    "📣 " + name,
-    "🆔 " + meta.id,
-    meta?.thread?.description ? "📝 " + String(meta.thread.description).slice(0, 160) : "",
-    Number.isFinite(Number(followers)) ? "👥 " + followers + " follower(s)" : ""
-  ].filter(Boolean).join("\n");
+function followedList(ctx) {
+  return ctx.store.get("channels:followed", []);
 }
 
-const commands = [
+function rememberChannel(ctx, jid, name) {
+  const list = followedList(ctx).filter(item => item.jid !== jid);
+  list.push({ jid, name: String(name || "channel").slice(0, 60) });
+  ctx.store.set("channels:followed", list);
+  ctx.store.set("channels:last", jid);
+}
+
+async function latestServerId(ctx, jid) {
+  const payload = await ctx.sock.newsletterFetchMessages(jid, 1, 0, 0);
+  const messages = payload?.messages || payload?.result?.messages || [];
+  const first = Array.isArray(messages) ? messages[0] : null;
+  if (!first) throw new Error("I could not see any post on that channel");
+  return String(first.server_id || first.serverId || String(first.id || "").split("_").pop() || "");
+}
+
+export default [
   {
     name: "cfollow",
+    aliases: ["chfollow"],
     category: "Channel",
-    description: "Follow a WhatsApp channel from its link.",
+    description: "follow a WhatsApp channel from its link",
     run: async ctx => {
-      const raw = String(ctx.args || "").trim();
-      if (!raw) throw new Error("Usage: " + ctx.config.prefix + "cfollow https://whatsapp.com/channel/...");
-      const meta = await resolveNewsletter(ctx, raw);
-      await ctx.sock.newsletterFollow(meta.id);
-      await ctx.reply("✅ Now following *" + String(meta.name || meta.id).slice(0, 60) + "*\n🆔 " + meta.id);
+      const arg = String(ctx.args || "").trim();
+      const { jid, name } = await resolveChannel(ctx, arg);
+      await ctx.sock.newsletterFollow(jid);
+      rememberChannel(ctx, jid, name);
+      await ctx.reply("Following *" + name + "* now. ✅");
     }
   },
   {
     name: "cunfollow",
     category: "Channel",
-    description: "Unfollow a channel, or all with 'all'.",
+    description: "unfollow a channel, or all with 'all'",
     run: async ctx => {
-      const raw = String(ctx.args || "").trim().toLowerCase();
-      if (!raw) throw new Error("Usage: " + ctx.config.prefix + "cunfollow <link-or-jid>\nOr unfollow everything: " +
-        ctx.config.prefix + "cunfollow all");
-      if (raw === "all") {
-        const jids = newsletterJids(ctx.sock);
-        if (!jids.length) throw new Error("No followed channels were found in this account's chat list.");
-        let count = 0;
-        for (const jid of jids) {
-          try {
-            await ctx.sock.newsletterUnfollow(jid);
-            count += 1;
-          } catch { /* keep unfollowing the rest */ }
+      const arg = String(ctx.args || "").trim();
+      if (arg.toLowerCase() === "all") {
+        const list = followedList(ctx);
+        for (const channel of list) {
+          try { await ctx.sock.newsletterUnfollow(channel.jid); } catch { /* keep going */ }
         }
-        await ctx.reply("👋 Unfollowed " + count + " channel(s).");
+        ctx.store.set("channels:followed", []);
+        await ctx.reply("Unfollowed " + list.length + " channel" + (list.length === 1 ? "" : "s") + ".");
         return;
       }
-      const jid = raw.endsWith("@newsletter") ? raw : (await resolveNewsletter(ctx, raw)).id;
+      const { jid, name } = await resolveChannel(ctx, arg);
       await ctx.sock.newsletterUnfollow(jid);
-      await ctx.reply("👋 Unfollowed " + jid + ".");
+      ctx.store.set("channels:followed", followedList(ctx).filter(item => item.jid !== jid));
+      await ctx.reply("Unfollowed *" + name + "*.");
     }
   },
   {
     name: "channels",
+    aliases: ["chlist"],
     category: "Channel",
-    description: "List the channels I follow.",
+    description: "list the channels I follow",
     run: async ctx => {
-      const jids = newsletterJids(ctx.sock);
-      if (!jids.length) {
-        await ctx.reply("No followed channels appear in this account's chat list yet. Follow one with " +
-          ctx.config.prefix + "cfollow <link>.");
+      const list = followedList(ctx);
+      if (!list.length) {
+        await ctx.reply("I am not following any channels. Send " + ctx.config.prefix + "cfollow with a channel link to add one.");
         return;
       }
-      const lines = [];
-      for (const jid of jids.slice(0, 25)) {
-        const chat = ctx.sock?.chats?.[jid];
-        const name = String(chat?.name || jid).slice(0, 60);
-        lines.push("• " + name + " — " + jid);
-      }
-      if (jids.length > 25) lines.push("… and " + (jids.length - 25) + " more.");
-      await ctx.reply(withPoweredFooter(unicodeBox("📢 FOLLOWED CHANNELS", lines.join("\n"), { footer: false }), 2500));
+      await ctx.reply(
+        "📢 Channels I follow:\n" +
+        list.map((channel, index) => (index + 1) + ". " + channel.name + " (`" + channel.jid + "`)").join("\n")
+      );
     }
   },
   {
     name: "cstatus",
     category: "Channel",
-    description: "Channel automation state for this account.",
+    description: "channel automation state for this account",
     run: async ctx => {
-      const jids = newsletterJids(ctx.sock);
-      await ctx.reply([
-        "📢 *CHANNEL STATE*",
-        "Followed channels visible: " + jids.length,
-        "Owner posting: available with " + ctx.config.prefix + "cpost <link> <text>",
-        "Reactions: " + ctx.config.prefix + "creact <link> <emoji>",
-        "",
-        "_DamzD stays passive with channels: nothing is auto-posted or auto-reacted._"
-      ].join("\n"));
+      const list = followedList(ctx);
+      await ctx.reply(
+        "📢 *Channel status*\n" +
+        "Following: " + list.length + " channel" + (list.length === 1 ? "" : "s") + "\n" +
+        "Session: 1 (this linked device)"
+      );
     }
   },
   {
     name: "cpost",
     category: "Channel",
-    description: "Post to a channel you own: link | text",
+    description: "post to a channel you own: link | text",
     run: async ctx => {
-      const raw = String(ctx.args || "");
-      const separator = raw.indexOf("|");
-      const link = raw.slice(0, separator < 0 ? raw.length : separator).trim();
-      const body = separator >= 0 ? raw.slice(separator + 1).trim() : "";
-      if (!body) throw new Error("Usage: " + ctx.config.prefix + "cpost <channel link> | the announcement text");
-      if (body.length > 2000) throw new Error("Keep the channel post under 2000 characters.");
-      const meta = await resolveNewsletter(ctx, link);
-      await ctx.sock.sendMessage(meta.id, { text: body });
-      await ctx.reply("🚀 Posted to *" + String(meta.name || meta.id).slice(0, 60) + "*.");
+      const raw = String(ctx.args || "").trim();
+      const [link, ...rest] = raw.split("|");
+      const text = rest.join("|").trim();
+      if (!link || !text) throw new Error("usage: " + ctx.config.prefix + "cpost <channel link> | your message");
+      const { jid, name } = await resolveChannel(ctx, link);
+      try {
+        await ctx.sock.sendMessage(jid, { text });
+        await ctx.reply("Posted to *" + name + "*. ✅");
+      } catch {
+        throw new Error("I could not post there — you need to own or admin that channel");
+      }
     }
   },
   {
     name: "creact",
+    aliases: ["chreact", "massreact", "mreact", "reactall"],
     category: "Channel",
-    description: "React to a channel's latest post: link | emoji",
+    description: "react to a channel's latest post: link | emoji",
     run: async ctx => {
-      const raw = String(ctx.args || "");
-      const separator = raw.indexOf("|");
-      const link = raw.slice(0, separator < 0 ? raw.length : separator).trim();
-      const emoji = separator >= 0 ? raw.slice(separator + 1).trim() : "";
-      if (!emoji) throw new Error("Usage: " + ctx.config.prefix + "creact <channel link> | 🔥");
-      if ([...emoji].length > 8 || !/\p{Extended_Pictographic}/u.test(emoji)) {
-        throw new Error("Send a single emoji to react with, e.g. 🔥");
+      const raw = String(ctx.args || "").trim();
+      const [target, ...rest] = raw.split(/\s+/);
+      const emoji = (rest.join(" ").match(/^\p{Extended_Pictographic}/u) || [rest.join(" ").trim()])[0] || "👍";
+      let jid = "";
+      let name = "channel";
+      if (target && (extractChannelCode(target) || target.endsWith("@newsletter"))) {
+        const resolved = await resolveChannel(ctx, target);
+        jid = resolved.jid;
+        name = resolved.name;
+      } else {
+        const stored = ctx.store.get("channels:last", "");
+        const list = followedList(ctx);
+        jid = target.endsWith("@newsletter") ? target : (stored || list[list.length - 1]?.jid || "");
+        name = list.find(item => item.jid === jid)?.name || name;
+        if (!jid) throw new Error("send the channel link, e.g. " + ctx.config.prefix + "creact <link> 🔥");
       }
-      const meta = await resolveNewsletter(ctx, link);
-      const feed = await ctx.sock.newsletterFetchMessages(meta.id, 1, 0, 0);
-      const posts = feed?.posts ?? feed?.messages ?? feed?.items ?? [];
-      const latest = Array.isArray(posts) ? posts[0] : null;
-      const serverId = latest?.server_id || latest?.serverId || latest?.id;
-      if (!serverId) throw new Error("No channel message was returned to react to. Try again later.");
-      await ctx.sock.newsletterReactMessage(meta.id, String(serverId), emoji);
-      await ctx.reply("🔥 Reacted " + emoji + " to the latest post in *" +
-        String(meta.name || meta.id).slice(0, 60) + "*.");
+      const serverId = await latestServerId(ctx, jid);
+      await ctx.sock.newsletterReactMessage(jid, serverId, emoji);
+      await ctx.reply("Reacted " + emoji + " to the latest post on *" + name + "*. (One account — this device.)");
     }
   },
   {
     name: "cvote",
+    aliases: ["chvote", "pollvote", "massvote", "mvote", "voteall"],
     category: "Channel",
-    description: "Channel poll voting info.",
+    description: "channel poll voting info",
     run: async ctx => {
-      const raw = String(ctx.args || "").trim();
-      if (!raw) throw new Error("Usage: " + ctx.config.prefix + "cvote <channel link>");
-      const meta = await resolveNewsletter(ctx, raw);
-      const feed = await ctx.sock.newsletterFetchMessages(meta.id, 5, 0, 0);
-      const posts = feed?.posts ?? feed?.messages ?? feed?.items ?? [];
-      const withPolls = (Array.isArray(posts) ? posts : [])
-        .filter(post => post?.message?.pollCreationMessage || post?.pollCreationMessage)
-        .slice(0, 5);
-      if (!withPolls.length) {
-        await ctx.reply("📊 No polls were found among the latest channel posts.");
-        return;
-      }
-      const lines = withPolls.map((post, index) => {
-        const poll = post?.message?.pollCreationMessage || post?.pollCreationMessage;
-        return (index + 1) + ". " + String(poll?.name || "(untitled poll)").slice(0, 120) +
-          "\n   Server ID: " + (post?.server_id || post?.serverId || "?") +
-          "\n   _Votes stay on the channel owner's side; DamzD can send votes via the channel UI._";
-      });
-      await ctx.reply(withPoweredFooter(unicodeBox("📊 CHANNEL POLLS — " + String(meta.name || "").slice(0, 40), lines.join("\n\n"), { footer: false }), 2500));
+      await ctx.reply(
+        "Channel polls are encrypted in a way my library cannot vote on reliably yet — WhatsApp only exposes poll votes to the official apps for now.\n" +
+        "Everything else channel-side works: " + ctx.config.prefix + "cfollow, " + ctx.config.prefix + "creact, " + ctx.config.prefix + "cpost."
+      );
     }
   },
   {
     name: "msessions",
+    aliases: ["msess", "sessioncount"],
     category: "Channel",
-    description: "How many sessions are live.",
+    description: "how many sessions are live",
     run: async ctx => {
-      const connected = Boolean(ctx.sock?.user);
-      await ctx.reply([
-        "🔌 *WHATSAPP SESSIONS*",
-        "Live WhatsApp session: 1 (" + (connected ? "connected ✅" : "not connected ⛔") + ")",
-        connected ? "Logged in as: +" + String(ctx.sock.user.id || "").split("@")[0].replace(/\D/g, "") : "",
-        "",
-        "_This build runs one primary WhatsApp session; the pairing dashboard shares its state._"
-      ].filter(Boolean).join("\n"));
+      await ctx.reply("1 session is live — this linked device (" + ctx.config.name + ").");
     }
   }
 ];
-
-export default commands;

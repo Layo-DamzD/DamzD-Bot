@@ -1,4 +1,4 @@
-# Render Blueprint — DamzD WhatsApp bot (v2.0.1, FEI-XMD engine underneath)
+# Render Blueprint — DamzD WhatsApp bot
 # Deploy: Render Dashboard → New → Blueprint → pick this repo.
 # Docs: https://render.com/docs/blueprint-spec
 services:
@@ -12,39 +12,41 @@ services:
     autoDeploy: true
     envVars:
       - key: NODE_VERSION
-        value: "22.12.0"
+        value: "20.9.0"
       - key: BOT_NAME
         value: DamzD
-      - key: BOT_VERSION
-        value: "2.4.2"
       - key: OWNER_NAME
         sync: false    # your name, e.g. Layo
       - key: OWNER_NUMBER
         sync: false    # international format, no + — e.g. 2348000000000
       - key: GROQ_API_KEY
         sync: false    # free key from console.groq.com
-      # public = everyone in chats can use commands; private = owner only.
-      # Flip from WhatsApp with .mode if the engine gains one.
-      - key: BOT_MODE
-        value: public
+      # PAIRING_CODE is intentionally NOT set: codes rotate (fresh random 8-digit
+      # one per request) so a dead code is always visible on the dashboard. Set a
+      # fixed 8-char A-Z0-9 value here only if you really want a constant code.
+      # self = only the owner's WhatsApp gets replies (private bot). Flip to
+      # public from WhatsApp with .mode public if you ever want everyone.
+      - key: ACCESS_MODE
+        value: self
+      # How many EXTRA WhatsApps friends may connect alongside the main one,
+      # each with its own private bot. Five is the cap — if all slots run at
+      # once on the smallest free tier, give the service more RAM.
+      - key: MAX_SESSIONS
+        value: "5"
       - key: PREFIX
         value: "."
+      - key: AUTO_DL
+        value: "true"
       - key: LOG_LEVEL
         value: warn
-      # Where the bot keeps its pairing session and the view-once/activity
-      # stores. Render free disks are ephemeral — a redeploy re-pairs.
-      - key: FEI_SESSION_DIR
-        value: ./auth_info_baileys
-      - key: FEI_DATA_DIR
-        value: ./data
-      # After the first deploy, set this to the service URL Render gives you
-      # (e.g. https://damzd.onrender.com) — .menu and the connect card show it.
-      - key: BOT_URL
-        sync: false
-      # Full mainstream songs via .song need this key (get one at
-      # apis.nabeestech.com). Without it .song still delivers full tracks
-      # from Audius, Audiomack and SoundCloud whenever the artist's real
-      # upload is there, and otherwise the identified song + YouTube link —
-      # no 30-second previews, ever.
+      # Optional: free key from apis.nabeestech.com restores .aio/.yt video
+      # downloads. Songs via .song work without it (JioSaavn engine).
       - key: NABEES_API_KEY
+        sync: false
+      # Optional: free Puter account tokens unlock the REAL flagship brains —
+      # .claude (Claude Sonnet), .chatgpt (GPT) and .gemini (Gemini) — through
+      # puter.ai.chat. Paste ONE token, or SEVERAL separated by commas: calls
+      # rotate through them round-robin and a rate-limited account is skipped.
+      # Without them those commands fall back to the built-in chain.
+      - key: PUTER_AUTH_TOKEN
         sync: false
