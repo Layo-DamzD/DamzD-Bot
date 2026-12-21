@@ -41,7 +41,7 @@ const { loadCommands, buildLookup, resolveCommandInput } = await import("../src/
 const { setAccessMode } = await import("../src/config.js");
 const { ChatMemory } = await import("../src/memory.js");
 const { JsonStore, ANTILINK_ON } = await import("../src/store.js");
-const { processMessage } = await import("../src/runtime.js");
+const { processMessage, cancelPendingArrivalNotes } = await import("../src/runtime.js");
 const assert = await import("node:assert");
 const fs = await import("node:fs");
 fs.rmSync(new URL("../test/.tmp-data", import.meta.url).pathname, { recursive: true, force: true });
@@ -86,6 +86,9 @@ const deps = { processed: new Set(), ownerActivity: new Map(), store, memory, lo
 const firstText = () => sent.map(item => item.content?.text || "").find(Boolean) || "";
 let passed = 0;
 async function check(label, fn) {
+  // The v1.4.46 fallback note is armed on a 3s timer — a timer armed by the
+  // PREVIOUS check must never fire inside this one's send-count assertions.
+  cancelPendingArrivalNotes();
   await fn();
   passed += 1;
   console.log("  ✔ " + label);
@@ -843,7 +846,8 @@ await check("connectNote greets the owner in the menu's look", async () => {
   const { connectNote } = await import("../commands/general.js");
   const note = connectNote({ name: "DamzD", prefix: "." });
   assert.match(note, /connected and online/);
-  assert.match(note, /1\.4\.45/);
+  const pkgVersion = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  assert.match(note, new RegExp(pkgVersion.replace(/\./g, "\\.")), "the connect note carries the package version");
   assert.match(note, /PREFIX|𝗣𝗥𝗘𝗙𝗜𝗫/);
   assert.match(note, /OWNER|𝗢𝗪𝗡𝗘𝗥/);
   assert.match(note, /MODE|𝗠𝗢𝗗𝗘/);
@@ -945,6 +949,9 @@ await check("reaction-save: reacting to a view-once pulls it back — access-gat
   };
   sent.length = 0;
   await processMessage(deps, nonOwnerSock, viewOnce);
+  // The fallback note is armed on a 3s timer — had the capture landed, the
+  // media itself would have arrived in the owner's chat and cancelled it.
+  await new Promise(resolve => setTimeout(resolve, 3600));
   assert.equal(sent.length, 1, "the arrival now notes the capture exactly once");
   assert.match(firstText(), /View-once remembered/, "the capture note makes the stash observable");
   assert.equal(sent[0].jid, "2348000000002@s.whatsapp.net", "the capture note goes to the bot's own account chat only");
@@ -991,6 +998,8 @@ await check("view-once stash catches ephemeral-wrapped view-onces", async () => 
       url: "https://mmg.whatsapp.net/v/t62.7118-24/eph.jpg", directPath: "/mms/image/eph", mimetype: "image/jpeg"
     } } } } } }
   });
+  // Same 3s fallback-note window as every real view-once arrival.
+  await new Promise(resolve => setTimeout(resolve, 3600));
   assert.equal(sent.length, 1, "the ephemeral view-once also notes its capture");
   assert.match(firstText(), /View-once remembered/, "the stash announces itself");
   assert.ok(findCachedViewOnce(chat, "VV-EPH-1"), "the stash found it UNDER the ephemeral wrapper");
@@ -1076,7 +1085,7 @@ await check("reaction to a message the bot never received notes the owner instea
     message: { reactionMessage: { key: { remoteJid: chat, id: "NEVER-SEEN-42", fromMe: false }, text: "👀" } }
   });
   assert.match(firstText(), /never reached me/, "the owner learns why nothing was pulled");
-  assert.match(firstText(), /media messages remembered since boot/, "the note reports stash coverage");
+  assert.match(firstText(), /recent ids:/, "the note reports what the stash actually remembers");
   // reacting to a known plain-text message stays a silent no-op
   const { cacheMessage } = await import("../src/cache.js");
   cacheMessage("PLAINTEXT-1", { jid: chat, text: "just talking", node: { conversation: "just talking" } });

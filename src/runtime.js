@@ -23,7 +23,7 @@ import { registerCallHook, runSideEffects, recordActivity } from "./hooks.js";
 import { HARD_PAUSED, PAUSE_NOTE } from "./flags.js";
 import { resolveJidNumber } from "./lidmap.js";
 import { getCached, cacheMessage } from "./cache.js";
-import { stashViewOnce, stashRememberMedia, findCachedViewOnce, findViewOnceCarrier, readCachedMedia, viewOnceCacheSize, recentStashIds } from "./viewonce.js";
+import { stashViewOnce, stashRememberMedia, stashWithheldStub, findCachedViewOnce, findViewOnceCarrier, readCachedMedia, onCapturedMedia, recentStashIds } from "./viewonce.js";
 import { connectNote } from "../commands/general.js";
 
 const MAX_PROCESSED_IDS = 2000;
@@ -344,7 +344,7 @@ function noteViewOnceCapture(sock, msg) {
     const idTail = String(msg.key?.id || "").slice(-10);
     const idPart = idTail ? " (id …" + idTail + ")" : "";
     sock.sendMessage(own + "@s.whatsapp.net", {
-      text: "🔒 View-once remembered from " + who + idPart + " the moment it arrived — the bytes are being captured now. React ❤️ or reply Ggs to that message to save it, even hours later or after it has been viewed."
+      text: "🔒 View-once remembered from " + who + idPart + " — the bytes did not land within seconds, so there is no saved copy yet. React ❤️ or reply Ggs to that message to pull it in; if it was opened or expired, only a resend from the sender helps."
     }).catch(() => {});
   } catch { /* a note must never break processing */ }
 }
@@ -396,8 +396,7 @@ async function handleReactionSave(deps, sock, msg) {
           const own = numberFromJid(String(sock?.user?.id || ""));
           if (own) {
             sock.sendMessage(own + "@s.whatsapp.net", {
-              text: "👀 That message reached me, but its content was withheld and your phone never re-served it — un-opened view-onces re-serve within seconds; opened or expired ones never do.\n" +
-                "I have asked your phone once more. If it stays quiet, ask the sender to resend it now — watch for my 🔒 note in your own chat, then react again. (id …" + String(target.id).slice(-10) + ")"
+              text: "👀 That message reached me, but WhatsApp withheld its content and your phone never re-served it — opened or expired view-onces never do. I asked once more; if it stays quiet, ask the sender to resend it now. (id …" + String(target.id).slice(-10) + ")"
             }).catch(() => {});
           }
         }
@@ -409,10 +408,7 @@ async function handleReactionSave(deps, sock, msg) {
         const own = numberFromJid(String(sock?.user?.id || ""));
         if (own) {
           sock.sendMessage(own + "@s.whatsapp.net", {
-            text: "👀 Reaction noted, but that message never reached me — there is nothing to pull back.\n" +
-              "WhatsApp does not re-deliver missed media — whether I was restarting, re-pairing, or the network never handed it over — so it cannot be recovered, opened or not.\n" +
-              "Ask the sender to resend it NOW — watch for my 🔒 note in your own chat — then react or reply Ggs to it.\n" +
-              "(id " + target.id + " — media messages remembered since boot: " + viewOnceCacheSize() + ". Recent ids: " + (recentStashIds(3).map(x => "…" + x).join("  ") || "none") + ".)"
+            text: "👀 Reaction noted, but that message never reached me — WhatsApp does not re-deliver media I missed (restart, re-pairing, or the network dropped it), so there is nothing to pull. Ask the sender to resend it now, then react fast. (id " + target.id + " · recent ids: " + (recentStashIds(3).map(x => "…" + x).join("  ") || "none") + ")"
           }).catch(() => {});
         }
       }
@@ -533,6 +529,85 @@ async function requestWithheldContent(sock, key, reason) {
   } catch { return false; }
 }
 
+// ---- v1.4.46: auto-save — how FEI XMD / Batman MD / Mad Bot do it ----
+// The captured bytes of every real view-once go straight to the owner's own
+// chat. No reaction, no notes, nothing asked. Since WhatsApp's Nov 2026
+// protocol change (Baileys issue #2930) linked devices receive many
+// view-onces WITHOUT content — every bot does — so the auto-save only fires
+// when the bytes actually landed (arrival capture or a late re-serve). When
+// they did not, ONE short line replaces the old wall of text, and
+// reactions/Ggs keep working exactly as before.
+let activeSock = null;            // refreshed on every processed message
+const autoSavedIds = new Set();   // stanza ids already auto-sent this boot
+let autoSaveBudget = 60;          // hard cap: a wild group cannot spam the owner's chat
+const AUTO_SAVE_WAIT_MS = 3000;   // how long an arrival waits for its capture
+const pendingArrivalNotes = new Map(); // id -> timer of the fallback note
+
+function initAutoSave() {
+  onCapturedMedia(async (key, entry, buffer) => {
+    try {
+      const [chat, id] = String(key).split("|");
+      if (!chat || !id || autoSavedIds.has(id) || autoSaveBudget <= 0) return;
+      if (entry.fromMe) return; // the owner's own sends need no relay
+      if (entry.kind === "unknown" || !entry.node) return; // a stub marker, not real media
+      await deliverAutoSave(chat, id, entry, buffer);
+    } catch { /* auto-save must never break capture */ }
+  });
+}
+
+async function deliverAutoSave(chat, id, entry, buffer) {
+  if (!buffer || buffer.length < 1024) return;
+  const own = numberFromJid(String(activeSock?.user?.id || ""));
+  if (!own) return;
+  const ownerJid = own + "@s.whatsapp.net";
+  if (chat === ownerJid) return; // it already lives in the owner's own chat
+  autoSavedIds.add(id);
+  if (autoSavedIds.size > 600) autoSavedIds.clear();
+  autoSaveBudget -= 1;
+  const caption = "🔒 view-once from " + withheldWho(chat) + " (id …" + id.slice(-10) + ")" +
+    (entry.node?.caption ? "\n\n" + String(entry.node.caption).slice(0, 400) : "");
+  const payload = entry.kind === "image" ? { image: buffer, caption }
+    : entry.kind === "video" ? { video: buffer, mimetype: entry.node?.mimetype || "video/mp4", caption }
+    : entry.kind === "audio" ? { audio: buffer, mimetype: entry.node?.mimetype || "audio/mpeg", ptt: entry.node?.ptt === true }
+    : { sticker: buffer };
+  await activeSock.sendMessage(ownerJid, payload);
+  console.log("[" + appConfig.name + "] view-once auto-saved id=…" + id.slice(-10) + " from " + chat.slice(0, 24));
+}
+
+// Every real view-once arrival arms ONE fallback note. If the capture lands
+// within the window, the media speaks for itself and the note is cancelled —
+// silence is the success signal. If it does not (withheld and never
+// re-served), the owner gets a single short line instead of the old essay.
+function scheduleViewOnceArrival(sock, msg) {
+  try {
+    const chat = String(msg?.key?.remoteJid || "");
+    const id = String(msg?.key?.id || "");
+    if (!chat || !id || msg.key.fromMe || pendingArrivalNotes.has(id)) return;
+    if (pendingArrivalNotes.size > 200) {
+      const oldest = pendingArrivalNotes.keys().next().value;
+      clearTimeout(pendingArrivalNotes.get(oldest));
+      pendingArrivalNotes.delete(oldest);
+    }
+    const timer = setTimeout(() => {
+      pendingArrivalNotes.delete(id);
+      if (autoSavedIds.has(id)) return; // the media already landed — no note
+      noteViewOnceCapture(sock, msg);
+    }, AUTO_SAVE_WAIT_MS);
+    if (timer.unref) timer.unref();
+    pendingArrivalNotes.set(id, timer);
+  } catch { /* notes must never break processing */ }
+}
+
+initAutoSave();
+
+// Test hook: kill every armed fallback note at once. The smoke suite calls
+// this between checks so a timer from one scenario never leaks its note into
+// the next scenario's send-count assertions.
+export function cancelPendingArrivalNotes() {
+  for (const timer of pendingArrivalNotes.values()) clearTimeout(timer);
+  pendingArrivalNotes.clear();
+}
+
 async function handleWithheldArrival(sock, msg) {
   // Detection: an arrival with no content at all, or an explicit stub
   // ("No message found"). Real messages always carry `message`.
@@ -554,6 +629,9 @@ async function handleWithheldArrival(sock, msg) {
       node: null
     });
   } catch { /* caching must never break processing */ }
+  // The view-once stash also records the marker, so a .ggs during the
+  // re-serve window reports "bytes expected" instead of "dead end".
+  try { stashWithheldStub(msg); } catch { /* passive tracking */ }
   const requested = await requestWithheldContent(sock, key, "arrival");
   const now = Date.now();
   if (requested && now - (withheldNoted.get(jid) || 0) > 3 * 60 * 1000) {
@@ -562,9 +640,7 @@ async function handleWithheldArrival(sock, msg) {
       const own = numberFromJid(String(sock?.user?.id || ""));
       if (own) {
         sock.sendMessage(own + "@s.whatsapp.net", {
-          text: "👀 A message arrived from " + withheldWho(jid) + " but WhatsApp delivered it to me without content — this is how linked devices receive some view-onces.\n" +
-            "I have asked your phone to re-serve it: if it is still un-opened, it lands within seconds — watch for the 🔒 note in this chat.\n" +
-            "If nothing arrives, it was already opened or has expired; ask the sender to resend it. (id …" + id.slice(-10) + ")"
+          text: "👀 A view-once from " + withheldWho(jid) + " arrived without content — WhatsApp now withholds view-onces from linked devices. I asked your phone to re-serve it: if it is still un-opened, the saved copy lands here in seconds; if not, ask the sender to resend. (id …" + id.slice(-10) + ")"
         }).catch(() => {});
       }
     } catch { /* notes must never break processing */ }
@@ -573,6 +649,9 @@ async function handleWithheldArrival(sock, msg) {
 }
 
 export async function processMessage(deps, sock, msg) {
+  // The auto-save hook sends through whichever socket processed the latest
+  // message — always current, even across reconnects and child sessions.
+  activeSock = sock;
   // Rescue content-withheld arrivals BEFORE the message-less early return
   // below — these used to vanish, taking the view-once with them.
   if (await handleWithheldArrival(sock, msg)) return;
@@ -614,11 +693,10 @@ export async function processMessage(deps, sock, msg) {
     }
   }
 
-  // Observability the recovery feature was missing: the instant a view-once
-  // is remembered, the owner hears about it in their own chat. If this note
-  // never appears for a message, the bot never saw it — and no reaction can
-  // ever recover what never arrived.
-  if (stashed) noteViewOnceCapture(sock, msg);
+  // v1.4.46: the capture arms ONE fallback note. If the auto-save lands the
+  // media in the owner's chat within seconds, the note is cancelled — silence
+  // is the success signal. Reactions and Ggs keep working on top either way.
+  if (stashed) scheduleViewOnceArrival(sock, msg);
 
   // Reaction-save first: reactions carry no text, so they would otherwise
   // die silently at the text gate below.

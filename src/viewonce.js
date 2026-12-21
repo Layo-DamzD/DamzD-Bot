@@ -67,6 +67,7 @@ function stashMediaNode(msg, node, kind, wasViewOnce) {
     kind,
     at: Date.now(),
     sender: normalizeJid(String(msg?.key?.participant || "")),
+    fromMe: Boolean(msg?.key?.fromMe),
     wasViewOnce: Boolean(wasViewOnce)
   };
   stash.set(key, entry);
@@ -160,6 +161,36 @@ export function findViewOnceCarrier(message, depth = 0) {
   return null;
 }
 
+// WhatsApp withheld a view-once from this device (the linked-device
+// "unavailable fanout" — since WhatsApp's Nov 2026 protocol change this is
+// how ALL companion devices receive many view-onces): an arrival with an id
+// but no content. Record a MARKER so the recovery paths know the bytes are
+// expected, and a .ggs fired during the re-serve window can tell that apart
+// from a dead end. The real copy (same stanza id) overwrites the marker the
+// moment it lands. Markers stay memory-only: initViewOnceStore skips
+// node-less entries.
+export function stashWithheldStub(msg) {
+  try {
+    const chat = normalizeJid(String(msg?.key?.remoteJid || ""));
+    const stanzaId = String(msg?.key?.id || "");
+    if (!chat || !stanzaId || stash.has(chat + "|" + stanzaId)) return false;
+    stash.set(chat + "|" + stanzaId, {
+      node: null,
+      kind: "unknown",
+      at: Date.now(),
+      sender: normalizeJid(String(msg?.key?.participant || "")),
+      fromMe: Boolean(msg?.key?.fromMe),
+      wasViewOnce: true,
+      marker: true
+    });
+    dirty = true;
+    prune();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---- capture-on-arrival: the bytes are home before anyone opens it ----
 
 function deleteMediaFile(entry) {
@@ -205,15 +236,46 @@ async function prefetchMedia(key, entry) {
     }
     const buffer = Buffer.concat(chunks);
     if (buffer.length < 1024) return; // a broken transfer is not a capture
-    fs.mkdirSync(mediaPath, { recursive: true });
-    enforceBudget();
-    const safe = key.replace(/[^A-Za-z0-9._-]/g, "_").slice(-120);
-    const file = path.join(mediaPath, safe + ".bin");
-    fs.writeFileSync(file, buffer);
-    entry.file = file;
-    entry.size = buffer.length;
-    dirty = true;
+    markCaptured(key, entry, buffer);
   } catch { /* capture is best-effort — the live download ladder still exists */ }
+}
+
+// One funnel for every successful capture (arrival prefetch or a test seed):
+// write the bytes, remember them on the entry, and fire the runtime's
+// auto-save hook — the media leaves for the owner's chat the moment it is
+// safe on disk.
+function markCaptured(key, entry, buffer) {
+  const safe = key.replace(/[^A-Za-z0-9._-]/g, "_").slice(-120);
+  const file = path.join(mediaPath, safe + ".bin");
+  fs.mkdirSync(mediaPath, { recursive: true });
+  enforceBudget();
+  fs.writeFileSync(file, buffer);
+  entry.file = file;
+  entry.size = buffer.length;
+  dirty = true;
+  try { if (capturedHandler) capturedHandler(key, entry, buffer); } catch { /* the hook must never break capture */ }
+}
+
+// The auto-save hook (v1.4.46): runtime registers one callback and every
+// successful capture hands it the bytes. This is what lets a view-once land
+// in the owner's own chat with no reaction asked for.
+let capturedHandler = null;
+export function onCapturedMedia(handler) {
+  capturedHandler = typeof handler === "function" ? handler : null;
+}
+
+// Test hook: seeds the capture file a successful prefetch would have
+// written, so the auto-save path can be exercised offline.
+export function testSeedCapture(chatJid, stanzaId, buffer) {
+  try {
+    const chat = normalizeJid(String(chatJid || ""));
+    const entry = stash.get(chat + "|" + String(stanzaId || ""));
+    if (!entry || !mediaPath || !Buffer.isBuffer(buffer)) return false;
+    markCaptured(chat + "|" + String(stanzaId), entry, buffer);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The captured bytes for a stash entry, or null when there are none.
@@ -282,6 +344,16 @@ export function findCachedViewOnce(chatJid, stanzaId) {
   const id = String(stanzaId || "");
   if (!id) return null;
   const chat = normalizeJid(String(chatJid || ""));
+  const view = entry => ({
+    node: entry.node,
+    kind: entry.kind,
+    sender: entry.sender,
+    fromMe: Boolean(entry.fromMe),
+    file: entry.file,
+    size: entry.size,
+    wasViewOnce: entry.wasViewOnce,
+    marker: entry.marker === true
+  });
   if (chat) {
     const entry = stash.get(chat + "|" + id);
     if (entry) {
@@ -289,7 +361,7 @@ export function findCachedViewOnce(chatJid, stanzaId) {
         stash.delete(chat + "|" + id);
         return null;
       }
-      return { node: entry.node, kind: entry.kind, sender: entry.sender, file: entry.file, size: entry.size, wasViewOnce: entry.wasViewOnce };
+      return view(entry);
     }
   }
       // Fallback: WhatsApp can deliver the same chat under two jid forms (the
@@ -303,7 +375,7 @@ export function findCachedViewOnce(chatJid, stanzaId) {
           stash.delete(key);
           continue;
         }
-        return { node: entry.node, kind: entry.kind, sender: entry.sender, file: entry.file, size: entry.size, wasViewOnce: entry.wasViewOnce };
+        return view(entry);
       }
     }
   return null;
