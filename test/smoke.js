@@ -859,7 +859,7 @@ await check("botImagePayload handles URLs, files and missing files", async () =>
   const { botImagePayload } = await import("../src/utils.js");
   const asUrl = botImagePayload({ botImage: "https://example.com/pic.jpg" });
   assert.deepEqual(asUrl, { image: { url: "https://example.com/pic.jpg" } });
-  const asFile = botImagePayload({ botImage: "assets/bot-image.png" });
+  const asFile = botImagePayload({ botImage: "assets/bot-image.jpg" });
   assert.ok(Buffer.isBuffer(asFile.image), "local file becomes a Buffer");
   assert.equal(botImagePayload({ botImage: "assets/does-not-exist.png" }), null);
   assert.equal(botImagePayload({ botImage: "" }), null);

@@ -100,7 +100,11 @@ async function sendSong(ctx, query) {
     const audio = await resolveYouTubeAudioNabees(found.url);
     const buffer = await fetchBuffer(audio.url, { timeoutMs: 60000, label: "rescue stream" });
     if (buffer.length < 150 * 1024) throw new Error("the rescue stream came back broken");
-    await announceFound(ctx, { title: audio.title || found.title });
+    // "YouTube video" is the API's generic placeholder for a missing title —
+    // the query itself is the honest label then (the user saw "Song found:
+    // YouTube video" for pink venom).
+    const displayTitle = [audio.title, found.title].find(t => t && !/^youtube video$/i.test(String(t))) || query;
+    await announceFound(ctx, { title: displayTitle });
     await ctx.typing(800);
     return await ctx.send({ audio: buffer, mimetype: "audio/mpeg", fileName: cleanTitle(audio.title || found.title) + ".mp3", ptt: false });
   } catch {

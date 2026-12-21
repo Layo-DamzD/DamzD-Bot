@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { compressForWhatsApp } from "./mediautil.js";
 
-// The bot's picture (assets/bot-image.png by default, or a BOT_IMAGE URL) —
+// The bot's picture (assets/bot-image.jpg by default, or a BOT_IMAGE URL) —
 // sent first on .menu, .help and the connect note. A URL passes straight
 // through; a local file is read once and cached. Null when nothing usable is
 // set, so callers simply skip the picture.

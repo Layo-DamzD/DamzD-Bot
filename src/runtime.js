@@ -78,6 +78,18 @@ const AI_COOLDOWN_MS = 2500;
 // and the bare words are two doors to the same commands.
 const BARE_GROUP_WORDS = ["song", "play", "music", "video", "ytmp4", "ggs", "gg", "save"];
 const BARE_DM_WORDS = ["menu", "help", "ping", "sections"];
+// Commands anyone may run — banned users aside (they were shown out long
+// before this set is consulted). These are the media and recovery doors: a
+// friend typing "song pink venom" in a group chat or their own DM gets the
+// audio in that same chat. That demo is what sells the bot, and the old
+// self-mode wall in front of it is exactly why buyers saw silence in their
+// own chats and groups while it worked in the owner's DM. Menus, the AI
+// brain, owner tools and group admin stay behind the access gate.
+const MEDIA_COMMANDS = new Set([
+  "song", "play", "music", "yt", "video", "ytmp3", "ytmp4", "ytsearch",
+  "aio", "tiktok", "tiktok2", "fb", "insta", "twitter", "lyrics",
+  "Ggs", "gg", "save", "sendvv", "vvinfo", "sticker"
+]);
 const REACTION_MEDIA_KINDS = [
   ["imageMessage", "image"],
   ["videoMessage", "video"],
@@ -419,7 +431,11 @@ async function handleReactionSave(deps, sock, msg) {
     const senderNumber = numberFromJid(senderJid);
     owner = Boolean(msg.key.fromMe) || isOwnerNumber(senderNumber);
     const banned = deps.store.get("banned", []).map(entry => String(entry).replace(/\D/g, ""));
-    if (!owner && (appConfig.accessMode !== "public" || banned.includes(senderNumber))) return false;
+    // The view-once pull is the feature people buy: anyone may react a
+    // view-once back into their own chat (banned users excepted). The old
+    // self-mode wall here is what made buyers think the feature was broken —
+    // their reaction simply did nothing.
+    if (!owner && banned.includes(senderNumber)) return false;
 
     if (!["image", "video", "audio", "sticker"].includes(kind)) return false;
     const pull = async (targetNode = node) => {
@@ -757,13 +773,13 @@ export async function processMessage(deps, sock, msg) {
     }
   }
 
-  if (restricted) return;
-
   // Bare words first (no dot), then the dotted form — either door runs the
-  // same command. The access gate above already decided who may speak to me,
-  // so in public mode friends get bare song/video/ggs/save too.
+  // same command.
   const parsed = resolveCommandInput(text, appConfig.prefix) ||
     resolveBareCommand(text, ctx.isGroup);
+  // The access gate now applies only to everything OUTSIDE the media set —
+  // see MEDIA_COMMANDS above for why.
+  if (restricted && (!parsed || !MEDIA_COMMANDS.has(parsed.name))) return;
   if (parsed) {
     const command = deps.lookup.get(parsed.name);
     if (command) {
@@ -860,6 +876,8 @@ export class DamzDBot {
     this.qrMode = false;      // "scan the QR" mode pauses background pairing codes
     this.resetting = false;   // a full reset from the dashboard is in progress
     this.authState = null;    // saved so mode switches can re-trigger pairing
+    this.sessionBackup = null; // MongoDB session backup (created in start())
+    this.backupTimer = null;
     this.pairingLog = [];
     this.logger = pino({ level: appConfig.logLevel });
   }
@@ -935,6 +953,28 @@ export class DamzDBot {
       return null;
     }
     const sessionDirectory = path.resolve(appConfig.sessionDirectory);
+    // Session backup (MongoDB via MONGODB_URI — Atlas M0 is free forever):
+    // deploys reconnect instead of forcing a fresh pairing on Render's
+    // ephemeral disk, which is exactly what kept wiping the login after
+    // every push. No URI → clean no-op, the boot is never blocked.
+    if (!this.sessionBackup) {
+      try {
+        const { createSessionBackup } = await import("./session-backup.js");
+        this.sessionBackup = createSessionBackup({
+          sessionDirectory,
+          mongoUri: String(process.env.MONGODB_URI || process.env.MONGO_URL || ""),
+          logger: this.logger
+        });
+      } catch { // backup must never block a boot
+        this.sessionBackup = { enabled: false, restoreIfMissing: async () => {}, scheduleSave() {}, flush: async () => {} };
+      }
+    }
+    // Restore the backed-up session BEFORE Baileys touches the directory —
+    // useMultiFileAuthState writes a fresh creds.json that would otherwise
+    // mask the backup.
+    if (this.sessionBackup.enabled) {
+      try { await this.sessionBackup.restoreIfMissing(); } catch { /* boot continues unpaired */ }
+    }
     const { state, saveCreds } = await useMultiFileAuthState(sessionDirectory);
     let version;
     try {
@@ -972,7 +1012,20 @@ export class DamzDBot {
       return sent;
     };
 
-    sock.ev.on("creds.update", saveCreds);
+    sock.ev.on("creds.update", () => {
+      saveCreds();
+      // Every credentials change re-lands the session in MongoDB (debounced
+      // inside the backup), and a 5-minute autosave covers a quiet session —
+      // a crash or deploy can then never lose the pairing.
+      this.sessionBackup?.scheduleSave();
+    });
+    if (this.sessionBackup?.enabled) {
+      clearInterval(this.backupTimer);
+      this.backupTimer = setInterval(() => {
+        void this.sessionBackup.flush().catch(() => {});
+      }, 300000);
+      if (this.backupTimer.unref) this.backupTimer.unref();
+    }
     registerCallHook(sock, this.store);
 
     sock.ev.on("connection.update", update => {

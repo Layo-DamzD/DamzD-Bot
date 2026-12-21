@@ -1,0 +1,152 @@
+// WhatsApp session backup — the fix for Render's ephemeral disk. Every
+// deploy wipes ./auth, which forced a fresh pairing after each push;
+// WhatsApp caps NEW-DEVICE linkings per number per day, so repeated deploys
+// eventually leave the dashboard unable to issue a code at all.
+//
+// MongoDB (MONGODB_URI / MONGO_URL — the owner already runs an Atlas
+// cluster): the paired auth directory is tarred into one blob and restored
+// before Baileys touches the disk, so a deploy reconnects instead of
+// re-pairing. No URI → clean no-op; the boot is never blocked.
+import { execFile } from "node:child_process";
+import fsSync from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const runFile = promisify(execFile);
+const SAVE_DEBOUNCE_MS = 30000;
+const MAX_BACKUP_BUFFER = 64 * 1024 * 1024;
+const MONGO_COLLECTION = "session_backups";
+const BACKUP_KEY = "damzd_session";
+
+function silentLogger() {
+  return { warn() {}, info() {}, error() {} };
+}
+
+// Only a PAIRED session is worth backing up — an unpaired creds.json (Baileys
+// writes one on first touch) must never overwrite a good backup.
+export function isPairedCredsFile(credsPath) {
+  try {
+    const creds = JSON.parse(fsSync.readFileSync(credsPath, "utf8"));
+    return creds?.registered === true || Boolean(creds?.encKeyPrivate);
+  } catch {
+    return false;
+  }
+}
+
+async function tarDirectory(sessionDirectory) {
+  const parent = path.dirname(sessionDirectory);
+  const name = path.basename(sessionDirectory);
+  const { stdout } = await runFile("tar", ["czf", "-", "-C", parent, name], {
+    maxBuffer: MAX_BACKUP_BUFFER,
+    timeout: 60000
+  });
+  return Buffer.from(stdout);
+}
+
+async function untarDirectory(sessionDirectory, buffer) {
+  const parent = path.dirname(sessionDirectory);
+  await fs.mkdir(sessionDirectory, { recursive: true });
+  await new Promise((resolve, reject) => {
+    const child = execFile("tar", ["xzf", "-", "-C", parent], { maxBuffer: MAX_BACKUP_BUFFER, timeout: 60000 }, error => {
+      if (error) reject(error); else resolve();
+    });
+    child.stdin.end(buffer);
+  });
+}
+
+export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {}) {
+  const log = logger || silentLogger();
+  const credsPath = path.join(sessionDirectory, "creds.json");
+  const enabled = Boolean(String(mongoUri || "").trim());
+  let client = null;
+  let saveTimer = null;
+  let saving = false;
+  let dirty = false;
+  let warned = false;
+
+  async function collection() {
+    if (!client) {
+      const { MongoClient } = await import("mongodb");
+      client = new MongoClient(String(mongoUri).trim(), { serverSelectionTimeoutMS: 10000 });
+      await client.connect();
+    }
+    return client.db().collection(MONGO_COLLECTION);
+  }
+
+  // The session dir on disk is the source of truth while it holds a PAIRED
+  // creds.json; a fresh/missing one must not mask a good backup.
+  function diskIsPaired() {
+    try {
+      return isPairedCredsFile(credsPath);
+    } catch {
+      return false;
+    }
+  }
+
+  async function restoreIfMissing() {
+    if (!enabled) return false;
+    if (diskIsPaired()) return false; // the disk already holds the live session
+    try {
+      const col = await collection();
+      const doc = await col.findOne({ key: BACKUP_KEY });
+      const data = doc?.data?.buffer ? Buffer.from(doc.data.buffer) : null;
+      if (!data || !data.length) {
+        log.warn?.("[session-backup] no stored session yet — pairing fresh");
+        return false;
+      }
+      await untarDirectory(sessionDirectory, data);
+      if (!diskIsPaired()) {
+        log.warn?.("[session-backup] restored backup still reads unpaired — pairing fresh");
+        return false;
+      }
+      log.info?.("[session-backup] session restored from MongoDB — reconnecting, not re-pairing");
+      return true;
+    } catch (error) {
+      if (!warned) {
+        warned = true;
+        log.warn?.("[session-backup] restore skipped: " + String(error?.message || error).slice(0, 160));
+      }
+      return false;
+    }
+  }
+
+  async function flush() {
+    if (!enabled || saving) return false;
+    if (!diskIsPaired()) return false; // never overwrite a good backup with an unpaired dir
+    saving = true;
+    try {
+      const data = await tarDirectory(sessionDirectory);
+      if (!data.length || data.length > MAX_BACKUP_BUFFER) return false;
+      const col = await collection();
+      await col.updateOne(
+        { key: BACKUP_KEY },
+        { $set: { key: BACKUP_KEY, data, bytes: data.length, savedAt: new Date() } },
+        { upsert: true }
+      );
+      dirty = false;
+      return true;
+    } catch (error) {
+      if (!warned) {
+        warned = true;
+        log.warn?.("[session-backup] save skipped: " + String(error?.message || error).slice(0, 160));
+      }
+      return false;
+    } finally {
+      saving = false;
+    }
+  }
+
+  function scheduleSave() {
+    if (!enabled) return;
+    dirty = true;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      if (dirty) void flush().catch(() => {});
+    }, SAVE_DEBOUNCE_MS);
+    if (saveTimer.unref) saveTimer.unref();
+  }
+
+  return { enabled, restoreIfMissing, scheduleSave, flush };
+}

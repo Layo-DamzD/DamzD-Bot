@@ -180,6 +180,82 @@ async function quotedMedia(ctx, { allowDocument = true } = {}) {
   throw new Error("I could not find any image, video or sticker in that message");
 }
 
+// The delivery pics from the DamzD repo (assets/delivery-sticker.webp): a
+// branded sticker lands in the owner's chat next to every recovered
+// view-once, so a save is unmistakable — this is the "delivered ✅" mark the
+// buyers were promised.
+let deliverySticker = null;
+async function sendDeliverySticker(ctx, target) {
+  try {
+    if (!deliverySticker) {
+      const fs = await import("node:fs");
+      const path = await import("node:path");
+      deliverySticker = fs.readFileSync(path.resolve(process.cwd(), "assets", "delivery-sticker.webp"));
+    }
+    await ctx.sock.sendMessage(target, { sticker: deliverySticker });
+  } catch { /* the sticker is garnish — never break a delivery */ }
+}
+
+// Shared delivery shape for the immediate path and the late one.
+async function deliverRecovered(ctx, target, source, buffer, node, kind) {
+  const origin = "From: " + source;
+  const caption = "👀 Recovered view-once\n" + origin + (node?.caption ? "\n\n" + String(node.caption) : "");
+  if (kind === "image") {
+    await ctx.sock.sendMessage(target, { image: buffer, caption });
+  } else if (kind === "video") {
+    await ctx.sock.sendMessage(target, { video: buffer, mimetype: node?.mimetype || "video/mp4", caption });
+  } else if (kind === "audio") {
+    await ctx.sock.sendMessage(target, { audio: buffer, mimetype: node?.mimetype || "audio/mpeg", ptt: node?.ptt === true });
+    await ctx.sock.sendMessage(target, { text: "👀 Recovered voice note\n" + origin });
+  } else if (kind === "sticker") {
+    await ctx.sock.sendMessage(target, { sticker: buffer });
+    await ctx.sock.sendMessage(target, { text: "👀 Recovered sticker\n" + origin });
+  } else {
+    await ctx.sock.sendMessage(target, { document: buffer, fileName: node?.fileName || "file", mimetype: node?.mimetype || "application/octet-stream" });
+    await ctx.sock.sendMessage(target, { text: "👀 Recovered file\n" + origin });
+  }
+}
+
+// The re-serve race: WhatsApp sometimes hands the bytes over seconds AFTER
+// the command already answered. Timers re-read the arrival stash at 4s, 10s
+// and 25s — the moment the copy lands, it is delivered automatically
+// (ported from the v2.7.4 DamzD repo).
+const lateArmed = new Set();
+function scheduleLateRecovery(ctx, quotedKey, deliver, delays = [4000, 10000, 25000]) {
+  const chat = String(quotedKey?.remoteJid || ctx.jid || "");
+  const id = String(quotedKey?.id || "");
+  if (!id || lateArmed.has(chat + "|" + id)) return;
+  const stamp = chat + "|" + id;
+  lateArmed.add(stamp);
+  if (lateArmed.size > 100) {
+    for (const key of lateArmed) { lateArmed.delete(key); if (lateArmed.size <= 60) break; }
+  }
+  let done = false;
+  for (const delayMs of delays) {
+    const last = delayMs >= Math.max(...delays);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          if (!done) {
+            const { findCachedViewOnce, readCachedMedia } = await import("../src/viewonce.js");
+            const fresh = findCachedViewOnce(chat, id);
+            if (fresh && (fresh.node || fresh.file)) {
+              const kind = fresh.kind === "unknown" ? "image" : fresh.kind;
+              const buffer = readCachedMedia(fresh) || await downloadNode(fresh.node, kind).catch(() => null);
+              if (buffer && buffer.length > 1024) {
+                done = true;
+                await deliver(buffer, fresh.node, kind);
+              }
+            }
+          }
+        } catch { /* a late check never breaks anything */ }
+        if (last) lateArmed.delete(stamp);
+      })();
+    }, delayMs);
+    if (timer.unref) timer.unref();
+  }
+}
+
 function ownNumberJid(ctx) {
   const number = String(ctx.sock?.user?.id || "").split("@")[0].split(":")[0].replace(/\D/g, "");
   return number ? number + "@s.whatsapp.net" : null;
@@ -199,18 +275,26 @@ export default [
     }
   },
   {
-    // Stealth skin: the menu shows a harmless gaming command, and typing it
-    // casually answers "GGs!" — but with a view-once quoted it silently does
-    // the recovery exactly like the old .vv did. The old name is gone
-    // everywhere (aliases show up in the menu, so .vv is not kept as one).
+    // Stealth skin kept: the menu shows a harmless gaming command, and typing
+    // it casually answers "GGs!" — with a view-once quoted it recovers the
+    // media. Ported from the v2.7.4 DamzD repo (the buyers' favourite): the
+    // lifecycle is now VISIBLE — 🔍 while hunting, 👍 on the quoted view-once
+    // when the save lands, ❌ when it fails — plus the delivery sticker in
+    // the owner's chat. The first buyer thought the feature was broken
+    // precisely because the old version stayed silent in the chat.
     name: "Ggs",
     aliases: ["gg"],
     category: "Tools",
     description: "say good game to the squad 🎮",
     run: async ctx => {
-      const hasQuoted = Boolean(ctx.msg.message?.extendedTextMessage?.contextInfo?.quotedMessage);
+      const info = ctx.msg.message?.extendedTextMessage?.contextInfo;
+      const hasQuoted = Boolean(info?.quotedMessage);
       if (!hasQuoted) {
-        await ctx.reply(pickReply(["GGs! 🎮🔥", "Good game! 🎮", "GG — well played. 🎮🔥"]));
+        await ctx.reply(pickReply([
+          "GGs! 🔥 legendary play.",
+          "GGs! that was clean. 😎",
+          "GGs! better luck next round. 🎮"
+        ]) + "\n\nReply it to a view-once photo/video and I save it to your DM — 👍 on the save means it landed.");
         return;
       }
       const target = ownNumberJid(ctx);
@@ -220,33 +304,35 @@ export default [
       // +251814620463268). Say "a contact" instead.
       const jid = String(ctx.jid || "");
       const source = ctx.isGroup ? "a group" : (jid.endsWith("@lid") ? "a contact" : "+" + numberFromJid(jid));
-      // House rule: nothing — no reply, no reaction, no typing indicator —
-      // is ever sent back to the chat the media came from. The person who
-      // sent the view-once will never know it was recovered. Everything
-      // lands quietly in your own "Message yourself" chat.
+      const selfIds = [ctx.sock?.user?.id, ctx.sock?.user?.lid].map(x => String(x || "").split("@")[0]).filter(Boolean);
+      const participantNum = String(info?.participant || "").split("@")[0];
+      const quotedKey = {
+        remoteJid: jid,
+        id: String(info?.stanzaId || ""),
+        fromMe: Boolean(participantNum && selfIds.includes(participantNum)),
+        ...(info?.participant ? { participant: String(info.participant) } : {})
+      };
+      await ctx.react("🔍"); // the chat sees the hunt start immediately
       try {
         const media = await quotedMedia(ctx, { allowDocument: true });
-        const origin = "From: " + source;
-        if (media.kind === "image") {
-          await ctx.sock.sendMessage(target, { image: media.buffer, caption: "👀 Recovered view-once\n" + origin + (media.node?.caption ? "\n\n" + media.node.caption : "") });
-        } else if (media.kind === "video") {
-          await ctx.sock.sendMessage(target, { video: media.buffer, mimetype: "video/mp4", caption: "👀 Recovered view-once\n" + origin + (media.node?.caption ? "\n\n" + media.node.caption : "") });
-        } else if (media.kind === "audio") {
-          await ctx.sock.sendMessage(target, { audio: media.buffer, mimetype: media.node?.mimetype || "audio/mpeg", ptt: media.node?.ptt === true });
-          await ctx.sock.sendMessage(target, { text: "👀 Recovered voice note\n" + origin });
-        } else if (media.kind === "sticker") {
-          await ctx.sock.sendMessage(target, { sticker: media.buffer });
-          await ctx.sock.sendMessage(target, { text: "👀 Recovered sticker\n" + origin });
-        } else {
-          await ctx.sock.sendMessage(target, { document: media.buffer, fileName: media.node?.fileName || "file", mimetype: media.node?.mimetype || "application/octet-stream" });
-          await ctx.sock.sendMessage(target, { text: "👀 Recovered file\n" + origin });
+        await deliverRecovered(ctx, target, source, media.buffer, media.node, media.kind);
+        await sendDeliverySticker(ctx, target);
+        // 👍 on the command AND on the quoted view-once — the 🔍 → 👍
+        // lifecycle reads as done right where the ask happened.
+        await ctx.react("👍");
+        if (quotedKey.id) {
+          await ctx.sock.sendMessage(jid, { react: { text: "👍", key: quotedKey } }).catch(() => {});
         }
       } catch (error) {
-        // Even failures stay out of the original chat — and for other people
-        // they stay out of everywhere, because a "could not recover" DM would
-        // reveal what the command really does. Only the owner gets the note.
+        await ctx.react("❌");
+        scheduleLateRecovery(ctx, quotedKey, async (buffer, node, kind) => {
+          await deliverRecovered(ctx, target, source, buffer, node, kind);
+          await sendDeliverySticker(ctx, target);
+        });
+        // Even failures stay out of the original chat — only the owner gets
+        // the note, and it promises the late delivery rather than a dead end.
         if (ctx.isOwner) {
-          await ctx.sock.sendMessage(target, { text: "I could not recover that one (from " + source + ") — " + String(error?.message || "it may have expired.") });
+          await ctx.sock.sendMessage(target, { text: "I could not recover that one (from " + source + ") — " + String(error?.message || "it may have expired.") + " If WhatsApp hands the bytes over within seconds, it lands here automatically." });
         }
       }
     }
