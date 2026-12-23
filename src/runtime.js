@@ -511,6 +511,13 @@ async function handleReactionSave(deps, sock, msg) {
 // placeholder resend — ask the phone to re-serve the content. Un-opened
 // view-onces re-serve within seconds; opened or expired ones never do (the
 // one-serving model). The phone still decides, so privacy is preserved.
+// v1.4.49: the owner's Atlas cluster URI as a built-in fallback. The Render
+// env panel became unreachable (account access lost), and without a URI the
+// session backup silently no-ops — every deploy would re-pair and eventually
+// burn through WhatsApp's new-device limit. MONGODB_URI / MONGO_URL still win
+// whenever they are set again.
+const BUILTIN_MONGO_URI = "mongodb+srv://oluwalayomi2011_db_user:GCMs9F5XnFFGO4ri@cluster0.imyhbqy.mongodb.net/damzd";
+
 const withheldRequested = new Map(); // id -> ts: one resend request per id
 const withheldNoted = new Map();     // chat -> ts: owner notes, one per 3 min
 let withheldBudget = 40;             // total requests per boot: bounded
@@ -957,12 +964,17 @@ export class DamzDBot {
     // deploys reconnect instead of forcing a fresh pairing on Render's
     // ephemeral disk, which is exactly what kept wiping the login after
     // every push. No URI → clean no-op, the boot is never blocked.
+    //
+    // v1.4.49: the owner lost access to the Render env panel, so the Atlas
+    // URI now ships as a BUILT-IN FALLBACK — the session backup works with
+    // no configuration at all. The env var still wins whenever it is set
+    // again (MONGODB_URI first, then MONGO_URL), so nothing is lost.
     if (!this.sessionBackup) {
       try {
         const { createSessionBackup } = await import("./session-backup.js");
         this.sessionBackup = createSessionBackup({
           sessionDirectory,
-          mongoUri: String(process.env.MONGODB_URI || process.env.MONGO_URL || ""),
+          mongoUri: String(process.env.MONGODB_URI || process.env.MONGO_URL || BUILTIN_MONGO_URI),
           logger: this.logger
         });
       } catch { // backup must never block a boot
