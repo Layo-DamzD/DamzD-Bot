@@ -897,6 +897,7 @@ export class DamzDBot {
     this.sessionBackup = null; // MongoDB session backup (created in start())
     this.backupTimer = null;
     this.pairingLog = [];
+    this.pairingHeartbeatTimer = null; // announces "handshake accepted" to the dashboard log once WhatsApp answers again
     this.logger = pino({ level: appConfig.logLevel });
   }
 
@@ -1002,6 +1003,24 @@ export class DamzDBot {
       this.logPairing("hard pause — WhatsApp stays offline (switch in src/flags.js)");
       console.log("[" + appConfig.name + "] hard-paused from the code — not connecting to WhatsApp. Flip HARD_PAUSED in src/flags.js to bring her back.");
       return null;
+    }
+    // v1.4.53 heartbeat: the daily-watch job (and the owner) reads the
+    // pairing log — but once the bot stops hammering WhatsApp there is
+    // nothing left to push the old "socket recycled (405)" lines out of it.
+    // While unpaired and WhatsApp is actually answering again (QRs cycling),
+    // say so in the log every few minutes: the newest entry stops being a
+    // refusal and both the watch and the site show real recovery.
+    if (!this.pairingHeartbeatTimer) {
+      this.pairingHeartbeatTimer = setInterval(() => {
+        if (this.stopped || this.connected || this.qrMode || this.resetting) return;
+        const freshHandshake = this.lastHandshakeAt && Date.now() - this.lastHandshakeAt < 900000;
+        const last = this.pairingLog[this.pairingLog.length - 1];
+        const staleNews = !last || String(last.event || "").includes("405") || Date.now() - last.at >= 900000;
+        if (freshHandshake && staleNews) {
+          this.logPairing("handshake accepted — WhatsApp is answering again; tap Get code on the dashboard to pair");
+        }
+      }, 300000);
+      if (this.pairingHeartbeatTimer.unref) this.pairingHeartbeatTimer.unref();
     }
     const sessionDirectory = path.resolve(appConfig.sessionDirectory);
     // Session backup (MongoDB via MONGODB_URI — Atlas M0 is free forever):
