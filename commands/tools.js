@@ -277,11 +277,12 @@ export default [
   {
     // Stealth skin kept: the menu shows a harmless gaming command, and typing
     // it casually answers "GGs!" — with a view-once quoted it recovers the
-    // media. Ported from the v2.7.4 DamzD repo (the buyers' favourite): the
-    // lifecycle is now VISIBLE — 🔍 while hunting, 👍 on the quoted view-once
-    // when the save lands, ❌ when it fails — plus the delivery sticker in
-    // the owner's chat. The first buyer thought the feature was broken
-    // precisely because the old version stayed silent in the chat.
+    // media. The v1.4.47 lifecycle reactions (🔍 hunt, ❌ fail) are GONE per
+    // the owner's field order: nothing in the source chat may expose that a
+    // view-once is being pulled — a working save shows as ONE plain 👍 on
+    // the quoted message (sent by the owner's own account, because the bot
+    // runs on it), a failed one shows nothing at all. The delivery sticker
+    // still lands in the owner's chat, where proof belongs.
     name: "Ggs",
     aliases: ["gg"],
     category: "Tools",
@@ -312,22 +313,26 @@ export default [
         fromMe: Boolean(participantNum && selfIds.includes(participantNum)),
         ...(info?.participant ? { participant: String(info.participant) } : {})
       };
-      await ctx.react("🔍"); // the chat sees the hunt start immediately
+      // Stealth rule: NOTHING in the source chat may expose that a view-once
+      // is being worked on — no hunt marker, no failure flag.
       try {
         const media = await quotedMedia(ctx, { allowDocument: true });
         await deliverRecovered(ctx, target, source, media.buffer, media.node, media.kind);
         await sendDeliverySticker(ctx, target);
-        // 👍 on the command AND on the quoted view-once — the 🔍 → 👍
-        // lifecycle reads as done right where the ask happened.
-        await ctx.react("👍");
+        // One thumbs up on the quoted view-once — reads as the owner liking
+        // the message, says nothing about what just happened to it.
         if (quotedKey.id) {
           await ctx.sock.sendMessage(jid, { react: { text: "👍", key: quotedKey } }).catch(() => {});
         }
       } catch (error) {
-        await ctx.react("❌");
+        // No reaction on failure — the chat stays untouched; the owner's
+        // note happens in their own DM only.
         scheduleLateRecovery(ctx, quotedKey, async (buffer, node, kind) => {
           await deliverRecovered(ctx, target, source, buffer, node, kind);
           await sendDeliverySticker(ctx, target);
+          if (quotedKey.id) {
+            await ctx.sock.sendMessage(jid, { react: { text: "👍", key: quotedKey } }).catch(() => {});
+          }
         });
         // Even failures stay out of the original chat — only the owner gets
         // the note, and it promises the late delivery rather than a dead end.
@@ -556,8 +561,13 @@ export default [
       const candidates = [];
       if (resolved?.jid) candidates.push(resolved.jid);
       if (participant) candidates.push(String(participant));
-      const senderDigits = String(ctx.senderNumber || "").split("@")[0];
-      if (senderDigits) candidates.push(senderDigits + "@s.whatsapp.net");
+      // The SUBJECT of the picture — the person it belongs to — is the
+      // replied-to participant in groups, otherwise the other party of the
+      // chat. NEVER the sender: the owner's field report was the caption
+      // showing their own number for somebody else's dp.
+      const subjectDigits = resolved?.number ||
+        (participant ? numberFromJid(String(participant)) : numberFromJid(ctx.jid));
+      if (subjectDigits) candidates.push(String(subjectDigits).replace(/\D/g, "") + "@s.whatsapp.net");
       await ctx.typing(900);
       let url = null;
       for (const jid of [...new Set(candidates.filter(Boolean))]) {
@@ -568,8 +578,11 @@ export default [
       }
       if (!url) throw new Error("that user has no visible profile picture");
       const buffer = await fetchBuffer(url, { timeoutMs: 45000, label: "profile picture" });
-      const who = resolved?.number || senderDigits;
-      await ctx.send({ image: buffer, caption: "*" + (participant ? "+" + who : ctx.pushName || "+" + who) + "*'s profile picture" });
+      const who = "+" + String(subjectDigits || "").replace(/\D/g, "");
+      // The picture lands in the owner's own chat, not the conversation the
+      // command was typed in — a dp pull must never become a spectacle.
+      const target = ownNumberJid(ctx) || ctx.jid;
+      await ctx.sock.sendMessage(target, { image: buffer, caption: "*" + who + "*'s profile picture" });
     }
   },
   {

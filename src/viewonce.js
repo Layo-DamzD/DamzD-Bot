@@ -133,11 +133,23 @@ export function stashRememberMedia(msg) {
     if (!message) return false;
     const chat = normalizeJid(String(msg?.key?.remoteJid || ""));
     const stanzaId = String(msg?.key?.id || "");
-    if (!chat || !stanzaId || stash.has(chat + "|" + stanzaId)) return false;
+    if (!chat || !stanzaId) return false;
+    // A withheld stub's marker must never block the REAL copy. When the
+    // phone re-serves the content, the same stanza id arrives again —
+    // usually as plain media, because the view-once wrapper does not
+    // survive the re-serve — and it MUST overwrite the marker, or every
+    // recovery path keeps reporting "withheld" forever (the field report
+    // of 23 Dec: re-serve requested, the bytes were refused at this exact
+    // guard, .ggs/.save/.vvinfo all dead).
+    const existing = stash.get(chat + "|" + stanzaId);
+    const upgradingMarker = existing?.marker === true;
+    if (existing && !upgradingMarker) return false;
     const found = findAnyMediaNode(message);
     if (!found) return false;
     const kind = KINDS.find(([nodeKey]) => nodeKey === found.key)?.[1] || "image";
-    return stashMediaNode(msg, found.node, kind, false);
+    // The marker proved the ORIGINAL arrival was a view-once — carry that
+    // truth into the re-served entry so the auto-save treats it as one.
+    return stashMediaNode(msg, found.node, kind, upgradingMarker);
   } catch {
     return false; // caching must never break message processing
   }
@@ -167,8 +179,8 @@ export function findViewOnceCarrier(message, depth = 0) {
 // but no content. Record a MARKER so the recovery paths know the bytes are
 // expected, and a .ggs fired during the re-serve window can tell that apart
 // from a dead end. The real copy (same stanza id) overwrites the marker the
-// moment it lands. Markers stay memory-only: initViewOnceStore skips
-// node-less entries.
+// moment it lands — stashRememberMedia allows exactly that upgrade. Markers
+// stay memory-only: initViewOnceStore skips node-less entries.
 export function stashWithheldStub(msg) {
   try {
     const chat = normalizeJid(String(msg?.key?.remoteJid || ""));

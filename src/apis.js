@@ -149,10 +149,27 @@ export async function chuckJoke() {
 }
 
 export async function programmingJoke() {
-  const list = await fetchJson("https://official-joke-api.appspot.com/jokes/programming/random", { label: "joke service" });
-  const joke = Array.isArray(list) ? list[0] : null;
-  if (!joke?.setup) throw new Error("the joke service had nothing for me");
-  return joke.setup + "\n\n…" + joke.punchline;
+  // The official-joke API spent all of 23 Dec returning 503s (the owner's
+  // field report: .progjoke dead). A fallback chain now, ending on an
+  // offline shelf, so the command can never dead-end again.
+  try {
+    const list = await fetchJson("https://official-joke-api.appspot.com/jokes/programming/random", { label: "joke service" });
+    const joke = Array.isArray(list) ? list[0] : null;
+    if (joke?.setup) return joke.setup + "\n\n…" + joke.punchline;
+  } catch { /* the primary is 503-ing — next door */ }
+  try {
+    const data = await fetchJson("https://v2.jokeapi.dev/joke/Programming?safe-mode", { label: "joke service" });
+    if (data?.type === "single" && data.joke) return String(data.joke);
+    if (data?.type === "twopart" && data.setup && data.delivery) return data.setup + "\n\n…" + data.delivery;
+  } catch { /* the offline shelf below always answers */ }
+  const offline = [
+    "Why do programmers prefer dark mode?\n\n…Because light attracts bugs.",
+    "There are two hard things in programming: cache invalidation, naming things, and off-by-one errors.",
+    "A SQL query walks into a bar, goes up to two tables and asks: may I join you?",
+    "Why did the programmer quit the job?\n\n…Because they did not get arrays (a raise).",
+    "How many programmers does it take to change a light bulb?\n\n…None, that is a hardware problem."
+  ];
+  return offline[Math.floor(Math.random() * offline.length)];
 }
 
 export async function uselessFact() {
