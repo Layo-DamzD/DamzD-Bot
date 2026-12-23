@@ -20,7 +20,7 @@ import { messageText, mentionedJids, quotedParticipant, numberFromJid, normalize
 import { config as appConfig, isOwnerNumber, addRuntimeOwner } from "./config.js";
 import { WELCOME_ON, GOODBYE_ON, ANTILINK_ON } from "./store.js";
 import { registerCallHook, runSideEffects, recordActivity } from "./hooks.js";
-import { HARD_PAUSED, PAUSE_NOTE } from "./flags.js";
+import { HARD_PAUSED, PAUSE_NOTE, PAIRING_QR_DEFAULT } from "./flags.js";
 import { resolveJidNumber } from "./lidmap.js";
 import { getCached, cacheMessage } from "./cache.js";
 import { stashViewOnce, stashRememberMedia, stashWithheldStub, findCachedViewOnce, findViewOnceCarrier, readCachedMedia, onCapturedMedia, recentStashIds } from "./viewonce.js";
@@ -889,7 +889,7 @@ export class DamzDBot {
     this.qrDataUrl = null;
     this.qrAt = null;
     this.lastManualPairingAt = 0;
-    this.qrMode = false;      // "scan the QR" mode pauses background pairing codes
+    this.qrMode = PAIRING_QR_DEFAULT; // "scan the QR" mode pauses background pairing codes
     this.resetting = false;   // a full reset from the dashboard is in progress
     this.authState = null;    // saved so mode switches can re-trigger pairing
     this.sessionBackup = null; // MongoDB session backup (created in start())
@@ -900,8 +900,17 @@ export class DamzDBot {
 
   // Rolling diagnostics window shown on the dashboard — the owner sees exactly
   // what WhatsApp answered (code issued, refused, socket cycled) without logs.
+  // v1.4.51: a 405 refusal loop used to flood all eight slots with the same
+  // line every few seconds, pushing every useful entry out — identical events
+  // inside one minute collapse into the newest one.
   logPairing(event) {
-    this.pairingLog.push({ at: Date.now(), event: String(event).slice(0, 140) });
+    const text = String(event).slice(0, 140);
+    const last = this.pairingLog[this.pairingLog.length - 1];
+    if (last && last.event === text && Date.now() - last.at < 60000) {
+      last.at = Date.now();
+      return;
+    }
+    this.pairingLog.push({ at: Date.now(), event: text });
     if (this.pairingLog.length > 8) this.pairingLog.shift();
   }
 
@@ -1070,6 +1079,7 @@ export class DamzDBot {
       // Keep the latest QR for the dashboard's scan-to-link fallback — that is
       // the pairing path the patched library's fix was confirmed for.
       if (update.qr) {
+        this.connectRefusals = 0; // the handshake went through — throttle lifted
         this.qrString = String(update.qr);
         this.qrAt = Date.now();
         QRCode.toDataURL(this.qrString, { margin: 2, width: 320 })
@@ -1198,7 +1208,17 @@ export class DamzDBot {
           }
           return;
         }
-        const delay = Math.min(30000, 2000 * (1 + Math.random() * 2));
+        // v1.4.51: when WhatsApp refuses the handshake itself — the 405
+        // Connection Failure seen on 23 Dec after the pairing storm burned
+        // the daily new-device quota — retrying every few seconds keeps the
+        // throttle hot and the pairing log flooded. Back off instead: 20s,
+        // then ×1.5 per consecutive refusal, capped at 5 minutes. Any
+        // progress (a QR arriving or connection open) resets the counter.
+        const refused = code === 405;
+        this.connectRefusals = refused ? (this.connectRefusals || 0) + 1 : 0;
+        const delay = refused
+          ? Math.min(300000, Math.round(20000 * Math.pow(1.5, Math.min(this.connectRefusals - 1, 12))))
+          : Math.min(30000, 2000 * (1 + Math.random() * 2));
         console.log("[" + appConfig.name + "] reconnecting in " + Math.round(delay / 1000) + "s...");
         setTimeout(() => {
           if (!this.stopped) this.start().catch(error => console.error(error?.message));
