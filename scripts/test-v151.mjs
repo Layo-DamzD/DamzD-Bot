@@ -28,10 +28,10 @@ ok("the refusal delay grows ×1.5 per consecutive refusal", runtime.includes("Ma
 ok("the delay is capped at 5 minutes", runtime.includes("Math.min(300000,"));
 ok("a QR arrival resets the refusal counter", /if \(update\.qr\) \{\s*\n\s*this\.connectRefusals = 0;/.test(runtime));
 
-// ---- 2. the boot default is scan-the-QR mode ----
-ok("PAIRING_QR_DEFAULT is true in flags.js", PAIRING_QR_DEFAULT === true);
+// ---- 2. the boot default is the pairing-code flow (the owner has ONE phone) ----
+ok("PAIRING_QR_DEFAULT is false — pairing code, not QR scan", PAIRING_QR_DEFAULT === false);
 const bot = new DamzDBot({ commands: [], lookup: {}, memory: new Map(), store: { get: () => false } });
-ok("a fresh boot starts in QR mode (no code requests)", bot.qrMode === true);
+ok("a fresh boot starts in pairing-code mode", bot.qrMode === false);
 
 // ---- 3. the pairing log no longer floods with identical lines ----
 bot.logPairing("socket recycled (405) Connection Failure");

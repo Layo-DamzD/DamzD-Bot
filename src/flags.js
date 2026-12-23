@@ -11,14 +11,15 @@
 
 export const HARD_PAUSED = false;
 
-// v1.4.51: default the dashboard to SCAN-THE-QR mode. On 23 Dec the pairing
-// storm (the old every-15s code re-requester) burned through WhatsApp's
-// daily new-device quota, and WhatsApp started refusing the connection
-// outright (405 Connection Failure loops). Until the throttle cools, the
-// gentle path is scanning a QR — it never sends a pairing-code request, the
-// thing WhatsApp punishes. The dashboard button still toggles this live;
-// the flag only chooses the boot default.
-export const PAIRING_QR_DEFAULT = true;
+// v1.4.52: REVERTED back to the pairing-code default. v1.4.51 tried making
+// scan-the-QR the boot default while WhatsApp's daily new-device throttle
+// cools off — but the owner has ONE phone: the QR must be displayed on a
+// second screen to scan it, and there isn't one. The pairing-code flow is
+// the one-phone flow: the 8 digits show in the dashboard and are typed into
+// WhatsApp's "Link with phone number instead". The 405 backoff (v1.4.51)
+// stays — that, not the QR switch, is what lets the throttle cool. The
+// dashboard button still toggles QR mode live for whoever wants it.
+export const PAIRING_QR_DEFAULT = false;
 
 export const PAUSE_NOTE =
   "I am switched off for a moment — I am not reading or answering anything right now. " +
