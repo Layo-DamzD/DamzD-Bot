@@ -288,10 +288,13 @@ const dashboardHtml = `<!doctype html>
       exp.textContent = "asking WhatsApp for a code — it lands within about 30 seconds";
       return;
     }
-    var left = 60 - age;
-    if (age < 30) { exp.className = "expires fresh"; exp.textContent = "fresh — type it on the phone now · " + left + "s left"; }
-    else if (age < 55) { exp.className = "expires stale"; exp.textContent = "getting old — hurry or tap New code · " + left + "s left"; }
-    else { exp.className = "expires dead"; exp.textContent = "expired — tap New code ↻ and type the NEW code"; }
+    // v1.4.50: the bot now holds ONE code per socket alive instead of
+    // re-requesting every few seconds — a re-request kills the pending
+    // registration, which is what made the phone answer "check if the code
+    // is correct". The countdown follows the real 150s latch window.
+    if (age < 45) { exp.className = "expires fresh"; exp.textContent = "fresh — WhatsApp → Linked devices → Link with phone number, type it now"; }
+    else if (age < 150) { exp.className = "expires stale"; exp.textContent = "still live — type THIS code; it will not be replaced behind you"; }
+    else { exp.className = "expires dead"; exp.textContent = "expired — tap New code ↻, then type the NEW code within 2 minutes"; }
   }
   function updateQrAge() {
     var el = document.getElementById("qrAge");

@@ -200,11 +200,18 @@ const DEFAULT_COUNTRY_CODE = (() => {
   return owner && !owner.startsWith("0") ? owner.slice(0, 3) : "234";
 })();
 
-function normalizePairingNumber(raw) {
+export function normalizePairingNumber(raw) {
   let digits = String(raw || "").replace(/\D/g, "");
   if (digits.startsWith("00")) digits = digits.slice(2);
   if (digits.startsWith("0") && digits.length >= 10 && digits.length <= 12) {
     digits = DEFAULT_COUNTRY_CODE + digits.slice(1);
+  }
+  // A common paste keeps the local 0 INSIDE the country code ("2340708…" —
+  // country code + 11 digits). The extra 0 binds the code to a number that
+  // does not exist, and the phone rejects it with "check if the code is
+  // correct". Drop it before it can do damage.
+  if (digits.startsWith(DEFAULT_COUNTRY_CODE + "0") && digits.length === DEFAULT_COUNTRY_CODE.length + 11) {
+    digits = DEFAULT_COUNTRY_CODE + digits.slice(DEFAULT_COUNTRY_CODE.length + 1);
   }
   return digits;
 }
@@ -871,6 +878,8 @@ export class DamzDBot {
     this.connected = false;
     this.pairingCode = null;
     this.pairingCodeAt = null;
+    this.pairingSock = null;
+    this.pairingCodeTarget = null;
     this.startedAt = Date.now();
     this.stopped = false;
     this.introSentAt = null;   // last connect-note time — the note repeats on every reconnect, throttled to one a minute
@@ -903,6 +912,20 @@ export class DamzDBot {
     // Single choke point: whatever number comes in — env fallback, dashboard
     // box, refresh button — it goes out international, never local format.
     const target = normalizePairingNumber(number);
+    // THE V1.4.50 FIX — one live code per socket. Every new requestPairingCode
+    // call kills the pending registration the phone is showing (the field
+    // note from the old refresh loop proved it: "a re-request fired while the
+    // phone was showing 'Logging in…' kills the pending registration"). The
+    // QR recycles every ~20s and the auto-trigger re-requested on each cycle
+    // — every 15s right after a manual request — so a freshly delivered code
+    // was dead before the user finished typing it, and the phone answered
+    // "check if the code is correct". Now a live code on THIS socket for THIS
+    // number is handed back untouched until it truly ages out.
+    const liveAge = Date.now() - (this.pairingCodeAt || 0);
+    if (this.pairingCode && this.pairingSock === sock && this.pairingCodeTarget === target && liveAge < 150000) {
+      this.logPairing("code still live (" + Math.floor(liveAge / 1000) + "s) — re-served, NOT re-requested");
+      return this.pairingCode;
+    }
     const ask = async () => {
       if (CUSTOM_PAIRING) {
         try {
@@ -920,6 +943,8 @@ export class DamzDBot {
     ]);
     this.pairingCode = code;
     this.pairingCodeAt = Date.now();
+    this.pairingSock = sock;
+    this.pairingCodeTarget = target;
     this.lastPairingIssueAt = Date.now();
     this.logPairing("code " + code + " issued for +" + target + (CUSTOM_PAIRING ? " (fixed)" : ""));
     return code;
@@ -1060,6 +1085,10 @@ export class DamzDBot {
       // forward and silently invalidates the QR currently on screen, so a
       // scan only succeeds when nothing else is touching the connection.
       if (update.qr && !state.creds?.registered && !this.qrMode) {
+        // The latch in issueCode keeps one code per socket alive — while it
+        // is young, skip the trigger entirely so the socket stays completely
+        // alone while the phone types the code in.
+        if (this.pairingCode && this.pairingSock === sock && Date.now() - (this.pairingCodeAt || 0) < 150000) return;
         const now = Date.now();
         // A number typed into the dashboard makes the next QR urgent: shorten
         // the throttle so the code lands on the fresh socket quickly.
@@ -1078,6 +1107,8 @@ export class DamzDBot {
         this.connected = true;
         this.pairingCode = null;
         this.pairingCodeAt = null;
+        this.pairingSock = null;
+        this.pairingCodeTarget = null;
         this.pairingTarget = null;
         this.qrString = null;
         this.qrDataUrl = null;
@@ -1310,11 +1341,12 @@ export class DamzDBot {
     if (this.qrMode) this.setQrMode(false, false); // asking for a code means code mode
     const sock = this.sock;
     if (!sock) return { ok: false, error: "still starting up — try again in a few seconds" };
-    // Same number and the current code is still young? Hand it back instead of
-    // requesting again — an extra request could interrupt a login in progress.
+    // Same number and the current code is still inside the latch window?
+    // Hand it back instead of requesting again — an extra request kills the
+    // registration the phone is typing against.
     if (digits === (this.pairingTarget || appConfig.ownerNumbers[0] || "") && this.pairingCode) {
       const age = Date.now() - (this.pairingCodeAt || 0);
-      if (age < 45000) return { ok: true, code: this.pairingCode, number: digits };
+      if (age < 150000) return { ok: true, code: this.pairingCode, number: digits };
     }
     this.pairingTarget = digits;
     this.logPairing("dashboard asked for a code for +" + digits);
@@ -1346,9 +1378,9 @@ export class DamzDBot {
     const sock = this.sock;
     const phoneNumber = this.pairingTarget || appConfig.ownerNumbers[0] || "";
     if (!sock || !phoneNumber) return { ok: false, error: "no active pairing socket" };
-    // A code younger than 45s is still the best one — re-requesting could
-    // interrupt a login that is mid-flight on the phone. Hand it back instead.
-    if (this.pairingCode && Date.now() - (this.lastPairingIssueAt || 0) < 45000) {
+    // A code inside the latch window is still the best one — re-requesting
+    // kills the pending registration mid-typing. Hand it back instead.
+    if (this.pairingCode && Date.now() - (this.pairingCodeAt || 0) < 150000) {
       return { ok: true, code: this.pairingCode };
     }
     try {
