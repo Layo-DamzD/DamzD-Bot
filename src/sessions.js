@@ -103,7 +103,11 @@ export class SessionManager {
       SESSION_DIR: auth,
       DATA_DIR: data,
       ACCESS_MODE: "self",
-      PORT: "0"
+      PORT: "0",
+      // v1.4.53: background pairing codes are gone. A child still asks for its
+      // first code on the first QR — a human just tapped Connect for this
+      // number, so somebody is watching — and never again after that.
+      PAIRING_AUTO_FIRST: "1"
     };
     delete env.PAIRING_CODE; // a fixed code would show on every child at once
 
@@ -145,6 +149,19 @@ export class SessionManager {
     }
     const registered = this.#entries();
     if (registered.some(entry => String(entry.number) === digits)) {
+      // Tapping Connect again for a number that is not linked yet is how the
+      // friend asks for a fresh pairing code (v1.4.53 removed the automatic
+      // background re-issue): restart the child so its first-QR code fires.
+      const entry = this.children.get(digits);
+      let linked = false;
+      try { linked = Boolean(JSON.parse(fs.readFileSync(path.join(this.root, digits, "status.json"), "utf8")).connected); } catch { /* not linked yet */ }
+      if (entry && !linked) {
+        entry.stopping = true; // the exit handler must not schedule its own respawn
+        try { entry.child.kill(); } catch { /* already gone */ }
+        this.spawn(digits);
+        console.log("[sessions] +" + digits + " restarted — a fresh pairing code shows in a few seconds");
+        return { ok: true, number: digits, restarted: true };
+      }
       return { ok: true, number: digits, existing: true };
     }
     if (registered.length >= this.maxSessions) {

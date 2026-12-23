@@ -284,8 +284,12 @@ const dashboardHtml = `<!doctype html>
     var exp = document.getElementById("expires");
     var age = parseInt(state.pairingCodeAgeSeconds, 10);
     if (isNaN(age) || !state.pairingCode) {
-      exp.className = "expires";
-      exp.textContent = "asking WhatsApp for a code — it lands within about 30 seconds";
+      // v1.4.53: codes no longer appear in the background — a dead code is
+      // withheld by the server, so the big box is only ever a live one.
+      exp.className = "expires" + (state.pairingCodeExpired ? " dead" : "");
+      exp.textContent = state.pairingCodeExpired
+        ? "the code has expired — tap New code ↻, then type the NEW code within 2 minutes"
+        : "no live code right now — tap Get code below; a code appears only while you are here";
       return;
     }
     // v1.4.50: the bot now holds ONE code per socket alive instead of
@@ -400,6 +404,11 @@ const dashboardHtml = `<!doctype html>
           "<div class='sesscode'>" + escapeHtml(s.pairingCode) + "</div>" +
           "<button class='sesscopy' data-copy='" + escapeHtml(s.pairingCode) + "'>Copy code for " + num + "</button>";
       }
+      // The child's dead code is withheld server-side (pairingCode null) but
+      // its age is still reported — show the honest "expired" state.
+      if (!s.stale && !s.banned && parseInt(s.pairingCodeAgeSeconds, 10) >= 150) {
+        return "<div class='sess'><span class='num'>" + num + "</span><span class='st warn'>code expired — tap Connect with this number again for a fresh one</span></div>";
+      }
       return "<div class='sess'><span class='num'>" + num + "</span><span class='st " + (s.stale ? "warn" : "") + "'>" + (s.stale ? "restarting…" : "starting up — the pairing code lands in a few seconds…") + "</span></div>";
     }).join("");
   }
@@ -438,6 +447,9 @@ const dashboardHtml = `<!doctype html>
     var btn = document.getElementById("reqBtn");
     var input = document.getElementById("pairInput");
     var digits = input.value.replace(/\D/g, "");
+    // Empty box = use the number the bot is already pairing for, so one tap
+    // on "Get code" is enough for the owner's own phone.
+    if (!digits && state && state.pairingNumber) digits = String(state.pairingNumber).replace(/\D/g, "");
     if (!digits) { btn.textContent = "Type a number"; setTimeout(function () { btn.textContent = "Get code"; }, 2000); return; }
     btn.disabled = true; btn.textContent = "Asking…";
     try {
