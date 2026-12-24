@@ -898,6 +898,8 @@ export class DamzDBot {
     this.backupTimer = null;
     this.pairingLog = [];
     this.pairingHeartbeatTimer = null; // announces "handshake accepted" to the dashboard log once WhatsApp answers again
+    this.socketWatchdogTimer = null; // restarts the socket when the retry chain dies silently — v1.4.54
+    this.lastSocketAttemptAt = null; // last time start() actually knocked on WhatsApp's door
     this.logger = pino({ level: appConfig.logLevel });
   }
 
@@ -977,6 +979,10 @@ export class DamzDBot {
       // Seconds since WhatsApp last completed the handshake (a QR arrived).
       // Fresh value while unpaired = the 405 new-device throttle has lifted.
       handshakeSecondsAgo: this.lastHandshakeAt ? Math.floor((Date.now() - this.lastHandshakeAt) / 1000) : null,
+      // Seconds since the bot last knocked on WhatsApp's door. Large while
+      // unpaired = the retry chain died; the v1.4.54 watchdog recycles it
+      // within ten minutes.
+      lastAttemptSecondsAgo: this.lastSocketAttemptAt ? Math.floor((Date.now() - this.lastSocketAttemptAt) / 1000) : null,
       pairingNumber: this.connected ? null : (this.pairingTarget || appConfig.ownerNumbers[0] || null),
       number: this.connected ? numberFromJid(this.sock?.user?.id || "") || null : null,
       qr: (!this.connected && this.qrDataUrl && this.qrAt && Date.now() - this.qrAt <= 65000) ? this.qrDataUrl : null,
@@ -1004,6 +1010,9 @@ export class DamzDBot {
       console.log("[" + appConfig.name + "] hard-paused from the code — not connecting to WhatsApp. Flip HARD_PAUSED in src/flags.js to bring her back.");
       return null;
     }
+    // v1.4.54: mark that the bot knocked on WhatsApp's door right now — the
+    // watchdog below reads this to notice a dead retry chain.
+    this.lastSocketAttemptAt = Date.now();
     // v1.4.53 heartbeat: the daily-watch job (and the owner) reads the
     // pairing log — but once the bot stops hammering WhatsApp there is
     // nothing left to push the old "socket recycled (405)" lines out of it.
@@ -1021,6 +1030,29 @@ export class DamzDBot {
         }
       }, 300000);
       if (this.pairingHeartbeatTimer.unref) this.pairingHeartbeatTimer.unref();
+    }
+    // v1.4.54 watchdog: the close-handler retry chain dies silently if a
+    // start() ever hangs before the socket's handlers are registered —
+    // exactly the 24 Dec stall (last knock 18:00 UTC, then three hours of
+    // nothing while the dashboard looked alive). Every 60s make sure the
+    // bot really knocked recently; if not, recycle the socket the way
+    // fullReset does and knock again.
+    if (!this.socketWatchdogTimer) {
+      this.socketWatchdogTimer = setInterval(() => {
+        if (HARD_PAUSED || this.stopped || this.connected || this.resetting) return;
+        const since = Date.now() - (this.lastSocketAttemptAt || 0);
+        if (since <= 600000) return;
+        const minutes = Math.round(since / 60000);
+        this.logPairing("watchdog: no attempt for " + minutes + " min — recycling the stuck socket");
+        console.log("[" + appConfig.name + "] watchdog: no attempt for " + minutes + " min — recycling the stuck socket");
+        this.resetting = true; // the dead socket's close handler must not schedule a second restart
+        try { this.sock?.end(new Error("watchdog recycled a stuck socket")); } catch { /* already gone */ }
+        setTimeout(() => {
+          this.resetting = false;
+          if (!this.stopped) this.start().catch(error => console.error(error?.message));
+        }, 3000);
+      }, 60000);
+      if (this.socketWatchdogTimer.unref) this.socketWatchdogTimer.unref();
     }
     const sessionDirectory = path.resolve(appConfig.sessionDirectory);
     // Session backup (MongoDB via MONGODB_URI — Atlas M0 is free forever):
