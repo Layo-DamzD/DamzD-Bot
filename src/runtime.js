@@ -899,6 +899,8 @@ export class DamzDBot {
     this.pairingLog = [];
     this.pairingHeartbeatTimer = null; // announces "handshake accepted" to the dashboard log once WhatsApp answers again
     this.socketWatchdogTimer = null; // restarts the socket when the retry chain dies silently — v1.4.54
+    this.resting = false;     // v1.4.55: stopped knocking on purpose — only a human tap wakes her
+    this.graceTimer = null;   // v1.4.55: the 30-min "nobody paired" window after a handshake
     this.lastSocketAttemptAt = null; // last time start() actually knocked on WhatsApp's door
     this.logger = pino({ level: appConfig.logLevel });
   }
@@ -983,6 +985,9 @@ export class DamzDBot {
       // unpaired = the retry chain died; the v1.4.54 watchdog recycles it
       // within ten minutes.
       lastAttemptSecondsAgo: this.lastSocketAttemptAt ? Math.floor((Date.now() - this.lastSocketAttemptAt) / 1000) : null,
+      // v1.4.55: true = deliberately silent after an unattended handshake;
+      // only a dashboard tap (Get code / New code / Start over) wakes her.
+      resting: !!this.resting,
       pairingNumber: this.connected ? null : (this.pairingTarget || appConfig.ownerNumbers[0] || null),
       number: this.connected ? numberFromJid(this.sock?.user?.id || "") || null : null,
       qr: (!this.connected && this.qrDataUrl && this.qrAt && Date.now() - this.qrAt <= 65000) ? this.qrDataUrl : null,
@@ -1008,6 +1013,13 @@ export class DamzDBot {
     if (HARD_PAUSED) {
       this.logPairing("hard pause — WhatsApp stays offline (switch in src/flags.js)");
       console.log("[" + appConfig.name + "] hard-paused from the code — not connecting to WhatsApp. Flip HARD_PAUSED in src/flags.js to bring her back.");
+      return null;
+    }
+    // v1.4.55: rest mode — a deliberate stop after an unattended handshake.
+    // Only a human action (Get code, New code, the scan switch, Start over)
+    // clears resting, so nothing here may reconnect on its own.
+    if (this.resting) {
+      console.log("[" + appConfig.name + "] resting — the socket stays down until the dashboard asks for a code");
       return null;
     }
     // v1.4.54: mark that the bot knocked on WhatsApp's door right now — the
@@ -1039,7 +1051,7 @@ export class DamzDBot {
     // fullReset does and knock again.
     if (!this.socketWatchdogTimer) {
       this.socketWatchdogTimer = setInterval(() => {
-        if (HARD_PAUSED || this.stopped || this.connected || this.resetting) return;
+        if (HARD_PAUSED || this.stopped || this.connected || this.resetting || this.resting) return;
         const since = Date.now() - (this.lastSocketAttemptAt || 0);
         if (since <= 600000) return;
         const minutes = Math.round(since / 60000);
@@ -1162,6 +1174,7 @@ export class DamzDBot {
       // Nothing else fires here, ever.
       if (update.qr && !state.creds?.registered && !this.qrMode) {
         this.lastHandshakeAt = Date.now();
+        this.armPairingGrace();
         // The latch in issueCode keeps one code per socket alive — while it
         // is young, skip everything so the socket stays completely alone
         // while the phone types the code in.
@@ -1183,6 +1196,7 @@ export class DamzDBot {
       }
       if (connection === "open") {
         this.connected = true;
+        this.disarmPairingGrace(); // v1.4.55: paired — the rest window is moot
         this.pairingCode = null;
         this.pairingCodeAt = null;
         this.pairingSock = null;
@@ -1260,7 +1274,7 @@ export class DamzDBot {
             ? "session rejected (" + code + ") " + raw
             : "socket recycled (" + code + ") " + raw
         );
-        if (this.stopped || this.resetting) return;
+        if (this.stopped || this.resetting || this.resting) return;
         if (code === DisconnectReason.loggedOut || code === 401) {
           // Usually an expired pairing code was used — wipe and re-pair cleanly.
           this.pairRecoveries = (this.pairRecoveries || 0) + 1;
@@ -1430,6 +1444,59 @@ export class DamzDBot {
     // left completely alone so the phone can finish linking.
   }
 
+  // v1.4.55 rest mode. An accepted handshake nobody uses still burns the
+  // new-device quota — the QR keeps cycling all night while the owner
+  // sleeps. So: when a QR arrives and no pairing happens within 30
+  // minutes, stop knocking entirely and rest until a human acts. The
+  // dashboard is the alarm clock — Get code, New code, the scan-QR switch
+  // and Start completely over all wake her.
+  armPairingGrace() {
+    if (this.resting || this.connected || this.graceTimer) return;
+    this.graceTimer = setTimeout(() => {
+      this.graceTimer = null;
+      if (this.stopped || this.connected || this.resting) return;
+      // A code in flight or freshly issued means a human IS pairing —
+      // never kill a registration the phone is typing against. Extend instead.
+      const codeFresh = this.pairingCode && Date.now() - (this.pairingCodeAt || 0) < 300000;
+      if (codeFresh || this.pendingPairing) {
+        this.armPairingGrace();
+        return;
+      }
+      this.resting = true;
+      this.logPairing("nobody paired — I stopped knocking so the quota rests with me. Tap Get code when you're back.");
+      console.log("[" + appConfig.name + "] nobody paired within the window — resting until the dashboard asks for a code");
+      this.resetting = true; // the dying socket's close handler must not schedule a restart
+      try { this.sock?.end(new Error("resting — nobody paired")); } catch { /* already closed */ }
+      setTimeout(() => { this.resetting = false; }, 3000);
+    }, 30 * 60000);
+    if (this.graceTimer.unref) this.graceTimer.unref();
+  }
+
+  disarmPairingGrace() {
+    if (this.graceTimer) {
+      clearTimeout(this.graceTimer);
+      this.graceTimer = null;
+    }
+  }
+
+  // The alarm clock: a resting socket comes back only when a human taps.
+  // Bring the socket up and wait for the handshake (a QR) so a code request
+  // lands on a live registration instead of a dead socket.
+  async wakeForPairing() {
+    if (!this.resting) return true;
+    this.resting = false;
+    this.logPairing("you're back — waking the socket for your pairing request");
+    const wakeAt = Date.now();
+    await this.start().catch(() => {});
+    const deadline = wakeAt + 45000;
+    while (Date.now() < deadline && !this.stopped) {
+      if (this.connected) return true;
+      if (this.lastHandshakeAt && this.lastHandshakeAt >= wakeAt) return true;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    return false;
+  }
+
   // Dashboard number box: generate a pairing code for ANY phone number the
   // owner types. Private deploy — and a pairing code is useless to a stranger
   // without physical access to that phone, so no auth is needed here.
@@ -1443,6 +1510,10 @@ export class DamzDBot {
     if (now - (this.lastManualPairingAt || 0) < 5000) return { ok: false, error: "one moment — try again in a few seconds" };
     this.lastManualPairingAt = now;
     if (this.qrMode) this.setQrMode(false, false); // asking for a code means code mode
+    if (!(await this.wakeForPairing())) {
+      this.pendingPairing = { target: digits };
+      return { ok: false, pending: true, error: "waking up from rest — if no code appears within a minute, tap Get code once more." };
+    }
     const sock = this.sock;
     if (!sock) return { ok: false, error: "still starting up — try again in a few seconds" };
     // Same number and the current code is still inside the latch window?
@@ -1481,8 +1552,12 @@ export class DamzDBot {
   async refreshPairingCode() {
     if (this.connected || this.stopped) return { ok: false, error: "already connected — no pairing needed" };
     if (this.qrMode) this.setQrMode(false, false);
-    const sock = this.sock;
     const phoneNumber = this.pairingTarget || appConfig.ownerNumbers[0] || "";
+    if (!(await this.wakeForPairing())) {
+      this.pendingPairing = { target: phoneNumber };
+      return { ok: false, pending: true, error: "waking up from rest — a fresh code appears with the next QR. If not, tap New code again." };
+    }
+    const sock = this.sock;
     if (!sock || !phoneNumber) return { ok: false, error: "no active pairing socket" };
     // A code inside the latch window is still the best one — re-requesting
     // kills the pending registration mid-typing. Hand it back instead.
@@ -1505,6 +1580,7 @@ export class DamzDBot {
   // long enough to be scanned. Switching back re-arms the code flow.
   setQrMode(on, trigger = true) {
     this.qrMode = !!on;
+    if (this.resting) this.wakeForPairing().catch(() => {}); // v1.4.55: the switch is a human action — wake her
     if (this.qrMode) {
       this.logPairing("QR scan mode on — background codes paused, the QR stays valid");
       return { ok: true, qrMode: true };
@@ -1530,6 +1606,8 @@ export class DamzDBot {
   async fullReset() {
     if (this.resetting) return { ok: false, error: "already resetting — give it a few seconds" };
     this.resetting = true;
+    this.resting = false; // v1.4.55: a human tapped — the rest is over
+    this.disarmPairingGrace();
     this.logPairing("full reset — wiping the session and starting over");
     this.pairRecoveries = 0;
     this.pairingCode = null;
