@@ -180,6 +180,19 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {})
         { $set: { key: BACKUP_KEY, data, bytes: data.length, savedAt: new Date() } },
         { upsert: true }
       );
+      // v1.4.61: verify the round trip. The doc found on 25 Dec was binary
+      // that an old save had pushed through a UTF-8 text layer (gzip's 1f 8b
+      // magic came back as 1f ef-bf-bd — replacement characters), so every
+      // restore died and every deploy re-paired. This refuses to trust a
+      // store that mangles bytes: if what came back is not what went in,
+      // the save screams instead of silently poisoning the next boot.
+      const back = await col.findOne({ key: BACKUP_KEY });
+      const stored = back?.data?.buffer ? Buffer.from(back.data.buffer) : null;
+      if (!stored || !stored.equals(data)) {
+        log.warn?.("[session-backup] save VERIFICATION FAILED — stored bytes differ (" +
+          (stored ? stored.length : 0) + " vs " + data.length + "); the next restore will not trust this doc");
+        return false;
+      }
       dirty = false;
       return true;
     } catch (error) {
