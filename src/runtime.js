@@ -495,15 +495,27 @@ async function handleReactionSave(deps, sock, msg) {
     }
     if (!buffer.length) throw new Error("empty media");
 
+    // v1.4.62: nabeestech-style delivery — the recovered view-once lands in
+    // the DM, NEVER back into the chat it came from. The old code forwarded
+    // into the source chat (a group would have seen everything). Same shape
+    // the other bots show: media first, then a plain "View-once saved"
+    // receipt naming the chat and the sender.
+    const ownNumber = numberFromJid(String(sock?.user?.id || ""));
+    const dmJid = ownNumber ? ownNumber + "@s.whatsapp.net" : chat;
     if (kind === "image") {
-      await sock.sendMessage(chat, { image: buffer, caption: node.caption || undefined });
+      await sock.sendMessage(dmJid, { image: buffer, caption: node.caption || undefined });
     } else if (kind === "video") {
-      await sock.sendMessage(chat, { video: buffer, mimetype: node.mimetype || "video/mp4", caption: node.caption || undefined });
+      await sock.sendMessage(dmJid, { video: buffer, mimetype: node.mimetype || "video/mp4", caption: node.caption || undefined });
     } else if (kind === "audio") {
-      await sock.sendMessage(chat, { audio: buffer, mimetype: node.mimetype || "audio/mpeg", ptt: node.ptt === true });
+      await sock.sendMessage(dmJid, { audio: buffer, mimetype: node.mimetype || "audio/mpeg", ptt: node.ptt === true });
     } else {
-      await sock.sendMessage(chat, { sticker: buffer });
+      await sock.sendMessage(dmJid, { sticker: buffer });
     }
+    const senderRaw = String(cached?.sender || "");
+    await sock.sendMessage(dmJid, {
+      text: "🔓 View-once saved\n💬 Chat: " + (numberFromJid(chat) || chat.split("@")[0] || "unknown") +
+        "\n👤 Sender: " + (senderRaw ? (numberFromJid(senderRaw) || senderRaw.split("@")[0]) : "unknown")
+    }).catch(() => {});
     return true;
   } catch {
     // A failed pull never speaks in the chat — silence keeps the skin.
