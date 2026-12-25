@@ -12,6 +12,7 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 
 const runFile = promisify(execFile);
 const SAVE_DEBOUNCE_MS = 30000;
@@ -59,6 +60,48 @@ async function untarDirectory(sessionDirectory, buffer) {
   });
 }
 
+function looksLikeTar(buffer) {
+  // Plain tar carries the "ustar" magic at offset 257.
+  return Buffer.isBuffer(buffer) && buffer.length > 262 && buffer.slice(257, 262).toString("latin1") === "ustar";
+}
+
+// v1.4.59: the blob in Atlas predates the tar format entirely, so the restore
+// walks the older shapes before giving up: tar (any compression) → gunzipped
+// tar → a single creds.json (the only file reconnection truly needs — the
+// rest of the auth directory regenerates). If nothing fits, the error names
+// the blob's first bytes and size, so the pairing log says exactly what is
+// stored instead of a bare tar complaint.
+async function restoreSessionDirectory(sessionDirectory, data) {
+  try {
+    await untarDirectory(sessionDirectory, data);
+    return;
+  } catch { /* try the older shapes below */ }
+  let raw = null;
+  try { raw = zlib.gunzipSync(data); } catch { raw = null; }
+  const blob = raw && raw.length ? raw : data;
+  if (looksLikeTar(blob)) {
+    const parent = path.dirname(sessionDirectory);
+    await fs.mkdir(sessionDirectory, { recursive: true });
+    await new Promise((resolve, reject) => {
+      const child = execFile("tar", ["xf", "-", "-C", parent], { maxBuffer: MAX_BACKUP_BUFFER, timeout: 60000 }, error => {
+        if (error) reject(error); else resolve();
+      });
+      child.stdin.end(blob);
+    });
+    return;
+  }
+  if (blob.length && blob[0] === 0x7b) {
+    const creds = JSON.parse(blob.toString("utf8")); // throws if not really JSON
+    if (!creds || (creds.registered !== true && !creds.encKeyPrivate)) {
+      throw new Error("stored creds.json is not a paired session");
+    }
+    await fs.mkdir(sessionDirectory, { recursive: true });
+    await fs.writeFile(path.join(sessionDirectory, "creds.json"), blob);
+    return;
+  }
+  throw new Error("unrecognized backup shape — first bytes " + data.slice(0, 4).toString("hex") + ", " + data.length + " bytes");
+}
+
 export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {}) {
   const log = logger || silentLogger();
   const credsPath = path.join(sessionDirectory, "creds.json");
@@ -103,7 +146,7 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {})
         log.warn?.("[session-backup] no stored session yet — pairing fresh");
         return "no-backup-in-mongo";
       }
-      await untarDirectory(sessionDirectory, data);
+      await restoreSessionDirectory(sessionDirectory, data);
       if (!diskIsPaired()) {
         log.warn?.("[session-backup] restored backup still reads unpaired — pairing fresh");
         return "backup-was-unpaired";
