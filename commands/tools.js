@@ -279,9 +279,9 @@ function ownNumberJid(ctx) {
   return number ? number + "@s.whatsapp.net" : null;
 }
 
-// The shared view-once pull behind .ggs and .vv (v1.4.57): one ladder, two
-// names — the stealth skin stays on .ggs, .vv matches the owner's muscle
-// memory from the bots they compared us with.
+// The shared view-once pull behind bare `ggs` and .ggs (v1.4.64): one ladder,
+// one name — the .vv handle was scrubbed because it is too well known; the
+// stealth skin is the thumbs-up and silence, never the command word.
 async function pullViewOnce(ctx) {
   const info = ctx.msg.message?.extendedTextMessage?.contextInfo;
   const hasQuoted = Boolean(info?.quotedMessage);
@@ -363,14 +363,6 @@ export default [
     aliases: ["gg"],
     category: "Tools",
     description: "say good game to the squad 🎮",
-    run: pullViewOnce
-  },
-  {
-    // v1.4.57: .vv runs the SAME recovery ladder as .ggs — same doors, more
-    // handles; the name matches what the owner knows from other bots.
-    name: "vv",
-    category: "Tools",
-    description: "pull a replied-to view-once (same as .ggs)",
     run: pullViewOnce
   },
   {

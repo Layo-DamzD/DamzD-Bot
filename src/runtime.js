@@ -88,7 +88,7 @@ const BARE_DM_WORDS = ["menu", "help", "ping", "sections"];
 const MEDIA_COMMANDS = new Set([
   "song", "play", "music", "yt", "video", "ytmp3", "ytmp4", "ytsearch",
   "aio", "tiktok", "tiktok2", "fb", "insta", "twitter", "lyrics",
-  "Ggs", "gg", "vv", "save", "sendvv", "vvinfo", "sticker"
+  "ggs", "gg", "save", "sendvv", "vvinfo", "sticker"
 ]);
 const REACTION_MEDIA_KINDS = [
   ["imageMessage", "image"],
@@ -590,7 +590,7 @@ async function requestWithheldContent(sock, key, reason, opts = {}) {
   if (!key?.id || withheldBudget <= 0) return false;
   const id = String(key.id);
   const now = Date.now();
-  // v1.4.57: force=true is for the follow-up asks (a reaction, a .vv, a
+  // v1.4.57: force=true is for the follow-up asks (a reaction, a .ggs, a
   // scheduled retry) — a human or the retry ladder explicitly wants the
   // phone asked again, so the one-per-10-minutes dedup steps aside.
   if (!opts.force && now - (withheldRequested.get(id) || 0) < 10 * 60 * 1000) return false;
@@ -875,7 +875,7 @@ export async function processMessage(deps, sock, msg) {
     resolveBareCommand(text, ctx.isGroup);
   // The access gate now applies only to everything OUTSIDE the media set —
   // see MEDIA_COMMANDS above for why.
-  if (restricted && (!parsed || !MEDIA_COMMANDS.has(parsed.name))) return;
+  if (restricted && (!parsed || !MEDIA_COMMANDS.has(parsed.name.toLowerCase()))) return;
   if (parsed) {
     const command = deps.lookup.get(parsed.name);
     if (command) {
