@@ -390,9 +390,11 @@ async function handleReactionSave(deps, sock, msg) {
     // that snapshot really was a view-once. Plain media the bot saw is
     // remembered too now, so a reaction to it recovers as well; only ids
     // that truly never arrived end at the owner note below.
+    let carrierMatched = false;
     if (!cached) {
       const carrier = findViewOnceCarrier(getCached(target.id)?.node);
       if (carrier) {
+        carrierMatched = true;
         const inner = unwrapMessage(carrier);
         for (const [nodeKey, kd] of REACTION_MEDIA_KINDS) {
           if (inner[nodeKey]) { node = inner[nodeKey]; kind = kd; break; }
@@ -443,7 +445,15 @@ async function handleReactionSave(deps, sock, msg) {
     // their reaction simply did nothing.
     if (!owner && banned.includes(senderNumber)) return false;
 
-    if (!["image", "video", "audio", "sticker"].includes(kind)) return false;
+    // v1.4.56: reactions pull VIEW-ONCES only. WhatsApp view-once is a
+    // photo/video thing — a voice note or sticker can never be one, and
+    // re-sending one on a casual ❤️ looked like the bot "forwarding" it
+    // into the chat (the 25 Dec field report). Plain-media reactions are
+    // a plain no-op again: the pull fires only for a genuine view-once
+    // (the stash's wasViewOnce flag, the node's own viewOnce flag, or the
+    // carrier fallback above).
+    if (!["image", "video"].includes(kind)) return false;
+    if (!(cached?.wasViewOnce === true || node.viewOnce === true || carrierMatched)) return false;
     const pull = async (targetNode = node) => {
       const stream = await downloadContentFromMessage(targetNode, kind === "sticker" ? "sticker" : kind);
       const chunks = [];
@@ -579,6 +589,12 @@ function initAutoSave() {
       if (!chat || !id || autoSavedIds.has(id) || autoSaveBudget <= 0) return;
       if (entry.fromMe) return; // the owner's own sends need no relay
       if (entry.kind === "unknown" || !entry.node) return; // a stub marker, not real media
+      // v1.4.56: auto-save is a view-once feature. The rememberMedia stash
+      // feeds this hook with EVERY plain media arrival too — without this
+      // gate every voice note and photo a friend sent landed in the owner's
+      // DM labelled "view-once" (the 25 Dec field report). Re-served
+      // view-onces carry wasViewOnce via the marker upgrade, so they pass.
+      if (!entry.wasViewOnce) return;
       await deliverAutoSave(chat, id, entry, buffer);
     } catch { /* auto-save must never break capture */ }
   });

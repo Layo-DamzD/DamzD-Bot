@@ -349,10 +349,15 @@ export default [
     run: async ctx => {
       await ctx.typing(1000);
       const media = await quotedMedia(ctx, { allowDocument: false });
+      // v1.4.56: the fork's send path wraps view-once itself — the supported
+      // shape is { image, viewOnce: true }. A hand-built viewOnceMessage
+      // envelope has no media key at the top level, so prepareWAMessageMedia
+      // threw Boom('Invalid media type') and .sendvv died before WhatsApp
+      // ever saw the message.
       if (media.kind === "image") {
-        await ctx.send({ viewOnceMessage: { message: { imageMessage: { ...media.node, url: undefined, image: media.buffer } } } });
+        await ctx.send({ image: media.buffer, viewOnce: true, caption: media.node?.caption || undefined });
       } else if (media.kind === "video") {
-        await ctx.send({ viewOnceMessage: { message: { videoMessage: { ...media.node, url: undefined, video: media.buffer } } } });
+        await ctx.send({ video: media.buffer, viewOnce: true, mimetype: media.node?.mimetype || "video/mp4", caption: media.node?.caption || undefined });
       } else {
         throw new Error("only photos and videos can be sent as view-once");
       }
