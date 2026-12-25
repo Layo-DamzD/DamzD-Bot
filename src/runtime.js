@@ -88,7 +88,7 @@ const BARE_DM_WORDS = ["menu", "help", "ping", "sections"];
 const MEDIA_COMMANDS = new Set([
   "song", "play", "music", "yt", "video", "ytmp3", "ytmp4", "ytsearch",
   "aio", "tiktok", "tiktok2", "fb", "insta", "twitter", "lyrics",
-  "Ggs", "gg", "save", "sendvv", "vvinfo", "sticker"
+  "Ggs", "gg", "vv", "save", "sendvv", "vvinfo", "sticker"
 ]);
 const REACTION_MEDIA_KINDS = [
   ["imageMessage", "image"],
@@ -420,7 +420,8 @@ async function handleReactionSave(deps, sock, msg) {
             }).catch(() => {});
           }
         }
-        await requestWithheldContent(sock, target, "reaction");
+        await requestWithheldContent(sock, target, "reaction", { force: true });
+        scheduleWithheldRetries(sock, target, "reaction");
         return false;
       }
       const neverSeen = !snap;
@@ -507,6 +508,20 @@ async function handleReactionSave(deps, sock, msg) {
   } catch {
     // A failed pull never speaks in the chat — silence keeps the skin.
     // Only the owner's own reaction earns a quiet note in their own chat.
+    // v1.4.57: the ladder failed but a human asked — the phone may still
+    // hold the bytes (the sender's device, or the owner's own send). Ask it
+    // again, now and on the retry clock; a late re-serve lands as a plain
+    // upgrade in the stash and the next reaction or late check finds it.
+    try {
+      const pullKey = {
+        remoteJid: target.remoteJid || chat,
+        id: target.id,
+        fromMe: Boolean(target.fromMe),
+        ...(cached?.sender ? { participant: cached.sender } : {})
+      };
+      await requestWithheldContent(sock, pullKey, "pull-fail", { force: true });
+      scheduleWithheldRetries(sock, pullKey, "pull-fail");
+    } catch { /* never break message processing */ }
     try {
       const ownerJid = String(appConfig.ownerNumbers[0] || "").replace(/\D/g, "");
       if (owner && ownerJid) {
@@ -546,11 +561,14 @@ function withheldWho(jid) {
     : (chat.endsWith("@lid") ? "a contact" : "+" + (numberFromJid(chat) || "unknown chat"));
 }
 
-async function requestWithheldContent(sock, key, reason) {
+async function requestWithheldContent(sock, key, reason, opts = {}) {
   if (!key?.id || withheldBudget <= 0) return false;
   const id = String(key.id);
   const now = Date.now();
-  if (now - (withheldRequested.get(id) || 0) < 10 * 60 * 1000) return false;
+  // v1.4.57: force=true is for the follow-up asks (a reaction, a .vv, a
+  // scheduled retry) — a human or the retry ladder explicitly wants the
+  // phone asked again, so the one-per-10-minutes dedup steps aside.
+  if (!opts.force && now - (withheldRequested.get(id) || 0) < 10 * 60 * 1000) return false;
   if (now - withheldLastSent < 3000) return false; // pace the protocol traffic
   try {
     if (typeof sock?.requestPlaceholderResend !== "function") return false;
@@ -566,6 +584,29 @@ async function requestWithheldContent(sock, key, reason) {
     console.log("[" + appConfig.name + "] content withheld for id=…" + id.slice(-10) + " — placeholder resend requested (" + reason + ")");
     return true;
   } catch { return false; }
+}
+
+// v1.4.57: one ask loses to a busy phone. WhatsApp Web's own placeholder flow
+// asks several times while the bubble is open — mirror that: re-ask at +8s,
+// +20s and +45s, stopping the moment real content lands (the marker upgrade
+// in the stash proves the phone answered). Every ask stays inside the boot
+// budget and the 3-second pacing in requestWithheldContent.
+function scheduleWithheldRetries(sock, key, reason) {
+  if (!key?.id) return;
+  const idStr = String(key.id);
+  const chat = String(key.remoteJid || "");
+  for (const delayMs of [8000, 20000, 45000]) {
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const fresh = findCachedViewOnce(chat, idStr);
+          if (fresh?.node) return; // served — the bytes are home, stop asking
+          await requestWithheldContent(sock, key, reason + "+retry", { force: true });
+        } catch { /* a retry must never break processing */ }
+      })();
+    }, delayMs);
+    if (timer.unref) timer.unref();
+  }
 }
 
 // ---- v1.4.46: auto-save — how FEI XMD / Batman MD / Mad Bot do it ----
@@ -678,6 +719,7 @@ async function handleWithheldArrival(sock, msg) {
   // re-serve window reports "bytes expected" instead of "dead end".
   try { stashWithheldStub(msg); } catch { /* passive tracking */ }
   const requested = await requestWithheldContent(sock, key, "arrival");
+  if (requested) scheduleWithheldRetries(sock, key, "arrival");
   const now = Date.now();
   if (requested && now - (withheldNoted.get(jid) || 0) > 3 * 60 * 1000) {
     withheldNoted.set(jid, now);

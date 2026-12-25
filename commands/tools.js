@@ -261,6 +261,64 @@ function ownNumberJid(ctx) {
   return number ? number + "@s.whatsapp.net" : null;
 }
 
+// The shared view-once pull behind .ggs and .vv (v1.4.57): one ladder, two
+// names — the stealth skin stays on .ggs, .vv matches the owner's muscle
+// memory from the bots they compared us with.
+async function pullViewOnce(ctx) {
+  const info = ctx.msg.message?.extendedTextMessage?.contextInfo;
+  const hasQuoted = Boolean(info?.quotedMessage);
+  if (!hasQuoted) {
+    await ctx.reply(pickReply([
+      "GGs! 🔥 legendary play.",
+      "GGs! that was clean. 😎",
+      "GGs! better luck next round. 🎮"
+    ]) + "\n\nReply it to a view-once photo/video and I save it to your DM — 👍 on the save means it landed.");
+    return;
+  }
+  const target = ownNumberJid(ctx);
+  if (!target) throw new Error("I could not resolve your own chat");
+  // A LID-mode DM renders as a 12-digit privacy id, not a phone number —
+  // never pretend it is one (the old "+" + digits produced nonsense like
+  // +251814620463268). Say "a contact" instead.
+  const jid = String(ctx.jid || "");
+  const source = ctx.isGroup ? "a group" : (jid.endsWith("@lid") ? "a contact" : "+" + numberFromJid(jid));
+  const selfIds = [ctx.sock?.user?.id, ctx.sock?.user?.lid].map(x => String(x || "").split("@")[0]).filter(Boolean);
+  const participantNum = String(info?.participant || "").split("@")[0];
+  const quotedKey = {
+    remoteJid: jid,
+    id: String(info?.stanzaId || ""),
+    fromMe: Boolean(participantNum && selfIds.includes(participantNum)),
+    ...(info?.participant ? { participant: String(info.participant) } : {})
+  };
+  // Stealth rule: NOTHING in the source chat may expose that a view-once
+  // is being worked on — no hunt marker, no failure flag.
+  try {
+    const media = await quotedMedia(ctx, { allowDocument: true });
+    await deliverRecovered(ctx, target, source, media.buffer, media.node, media.kind);
+    await sendDeliverySticker(ctx, target);
+    // One thumbs up on the quoted view-once — reads as the owner liking
+    // the message, says nothing about what just happened to it.
+    if (quotedKey.id) {
+      await ctx.sock.sendMessage(jid, { react: { text: "👍", key: quotedKey } }).catch(() => {});
+    }
+  } catch (error) {
+    // No reaction on failure — the chat stays untouched; the owner's
+    // note happens in their own DM only.
+    scheduleLateRecovery(ctx, quotedKey, async (buffer, node, kind) => {
+      await deliverRecovered(ctx, target, source, buffer, node, kind);
+      await sendDeliverySticker(ctx, target);
+      if (quotedKey.id) {
+        await ctx.sock.sendMessage(jid, { react: { text: "👍", key: quotedKey } }).catch(() => {});
+      }
+    });
+    // Even failures stay out of the original chat — only the owner gets
+    // the note, and it promises the late delivery rather than a dead end.
+    if (ctx.isOwner) {
+      await ctx.sock.sendMessage(target, { text: "I could not recover that one (from " + source + ") — " + String(error?.message || "it may have expired.") + " If WhatsApp hands the bytes over within seconds, it lands here automatically." });
+    }
+  }
+}
+
 export default [
   {
     name: "sticker",
@@ -287,60 +345,15 @@ export default [
     aliases: ["gg"],
     category: "Tools",
     description: "say good game to the squad 🎮",
-    run: async ctx => {
-      const info = ctx.msg.message?.extendedTextMessage?.contextInfo;
-      const hasQuoted = Boolean(info?.quotedMessage);
-      if (!hasQuoted) {
-        await ctx.reply(pickReply([
-          "GGs! 🔥 legendary play.",
-          "GGs! that was clean. 😎",
-          "GGs! better luck next round. 🎮"
-        ]) + "\n\nReply it to a view-once photo/video and I save it to your DM — 👍 on the save means it landed.");
-        return;
-      }
-      const target = ownNumberJid(ctx);
-      if (!target) throw new Error("I could not resolve your own chat");
-      // A LID-mode DM renders as a 12-digit privacy id, not a phone number —
-      // never pretend it is one (the old "+" + digits produced nonsense like
-      // +251814620463268). Say "a contact" instead.
-      const jid = String(ctx.jid || "");
-      const source = ctx.isGroup ? "a group" : (jid.endsWith("@lid") ? "a contact" : "+" + numberFromJid(jid));
-      const selfIds = [ctx.sock?.user?.id, ctx.sock?.user?.lid].map(x => String(x || "").split("@")[0]).filter(Boolean);
-      const participantNum = String(info?.participant || "").split("@")[0];
-      const quotedKey = {
-        remoteJid: jid,
-        id: String(info?.stanzaId || ""),
-        fromMe: Boolean(participantNum && selfIds.includes(participantNum)),
-        ...(info?.participant ? { participant: String(info.participant) } : {})
-      };
-      // Stealth rule: NOTHING in the source chat may expose that a view-once
-      // is being worked on — no hunt marker, no failure flag.
-      try {
-        const media = await quotedMedia(ctx, { allowDocument: true });
-        await deliverRecovered(ctx, target, source, media.buffer, media.node, media.kind);
-        await sendDeliverySticker(ctx, target);
-        // One thumbs up on the quoted view-once — reads as the owner liking
-        // the message, says nothing about what just happened to it.
-        if (quotedKey.id) {
-          await ctx.sock.sendMessage(jid, { react: { text: "👍", key: quotedKey } }).catch(() => {});
-        }
-      } catch (error) {
-        // No reaction on failure — the chat stays untouched; the owner's
-        // note happens in their own DM only.
-        scheduleLateRecovery(ctx, quotedKey, async (buffer, node, kind) => {
-          await deliverRecovered(ctx, target, source, buffer, node, kind);
-          await sendDeliverySticker(ctx, target);
-          if (quotedKey.id) {
-            await ctx.sock.sendMessage(jid, { react: { text: "👍", key: quotedKey } }).catch(() => {});
-          }
-        });
-        // Even failures stay out of the original chat — only the owner gets
-        // the note, and it promises the late delivery rather than a dead end.
-        if (ctx.isOwner) {
-          await ctx.sock.sendMessage(target, { text: "I could not recover that one (from " + source + ") — " + String(error?.message || "it may have expired.") + " If WhatsApp hands the bytes over within seconds, it lands here automatically." });
-        }
-      }
-    }
+    run: pullViewOnce
+  },
+  {
+    // v1.4.57: .vv runs the SAME recovery ladder as .ggs — same doors, more
+    // handles; the name matches what the owner knows from other bots.
+    name: "vv",
+    category: "Tools",
+    description: "pull a replied-to view-once (same as .ggs)",
+    run: pullViewOnce
   },
   {
     name: "sendvv",
