@@ -47,8 +47,12 @@ async function tarDirectory(sessionDirectory) {
 async function untarDirectory(sessionDirectory, buffer) {
   const parent = path.dirname(sessionDirectory);
   await fs.mkdir(sessionDirectory, { recursive: true });
+  // v1.4.59: auto-detect the compression ("xf", not "xzf"). The stored blob
+  // predates the gzip save format — "xzf" died with "not in gzip format" on
+  // every boot, the restore never succeeded, and every deploy re-paired.
+  // GNU tar's "xf" accepts gzip and plain tar alike.
   await new Promise((resolve, reject) => {
-    const child = execFile("tar", ["xzf", "-", "-C", parent], { maxBuffer: MAX_BACKUP_BUFFER, timeout: 60000 }, error => {
+    const child = execFile("tar", ["xf", "-", "-C", parent], { maxBuffer: MAX_BACKUP_BUFFER, timeout: 60000 }, error => {
       if (error) reject(error); else resolve();
     });
     child.stdin.end(buffer);
@@ -121,7 +125,12 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {})
     saving = true;
     try {
       const data = await tarDirectory(sessionDirectory);
-      if (!data.length || data.length > MAX_BACKUP_BUFFER) return false;
+      if (!data.length || data.length > MAX_BACKUP_BUFFER) {
+        // v1.4.59: this skip used to be SILENT — an over-cap session meant
+        // the Mongo doc stayed stale forever and nobody could see why.
+        log.warn?.("[session-backup] save skipped: " + data.length + " bytes (empty or over the cap)");
+        return false;
+      }
       const col = await collection();
       await col.updateOne(
         { key: BACKUP_KEY },
