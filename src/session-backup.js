@@ -84,30 +84,34 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {})
     }
   }
 
+  // v1.4.58: returns a readable OUTCOME, not a boolean — "restored", or one
+  // of the reasons a fresh pairing is needed. The runtime pipes it into the
+  // dashboard's pairing log, because Render's console is invisible to the
+  // owner and every deploy-then-re-pair loop was undiagnosable from outside.
   async function restoreIfMissing() {
-    if (!enabled) return false;
-    if (diskIsPaired()) return false; // the disk already holds the live session
+    if (!enabled) return "disabled";
+    if (diskIsPaired()) return "disk-already-paired"; // the disk already holds the live session
     try {
       const col = await collection();
       const doc = await col.findOne({ key: BACKUP_KEY });
       const data = doc?.data?.buffer ? Buffer.from(doc.data.buffer) : null;
       if (!data || !data.length) {
         log.warn?.("[session-backup] no stored session yet — pairing fresh");
-        return false;
+        return "no-backup-in-mongo";
       }
       await untarDirectory(sessionDirectory, data);
       if (!diskIsPaired()) {
         log.warn?.("[session-backup] restored backup still reads unpaired — pairing fresh");
-        return false;
+        return "backup-was-unpaired";
       }
       log.info?.("[session-backup] session restored from MongoDB — reconnecting, not re-pairing");
-      return true;
+      return "restored";
     } catch (error) {
       if (!warned) {
         warned = true;
         log.warn?.("[session-backup] restore skipped: " + String(error?.message || error).slice(0, 160));
       }
-      return false;
+      return "error: " + String(error?.message || error).slice(0, 100);
     }
   }
 

@@ -1150,7 +1150,17 @@ export class DamzDBot {
     // useMultiFileAuthState writes a fresh creds.json that would otherwise
     // mask the backup.
     if (this.sessionBackup.enabled) {
-      try { await this.sessionBackup.restoreIfMissing(); } catch { /* boot continues unpaired */ }
+      try {
+        const outcome = await this.sessionBackup.restoreIfMissing();
+        // v1.4.58: the pairing log is the owner's only window into boot —
+        // Render's console is invisible to them. Say what the restore did:
+        // "no-backup-in-mongo" means the save never ran or the cluster is
+        // unreachable from Render (Atlas network access), "restored" means
+        // the pairing survives this boot without a scan.
+        this.logPairing("session restore: " + String(outcome || "skipped"));
+      } catch (error) {
+        this.logPairing("session restore failed: " + String(error?.message || error).slice(0, 120));
+      }
     }
     const { state, saveCreds } = await useMultiFileAuthState(sessionDirectory);
     let version;
