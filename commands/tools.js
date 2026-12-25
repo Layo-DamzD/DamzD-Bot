@@ -114,6 +114,16 @@ async function quotedMedia(ctx, { allowDocument = true } = {}) {
     try {
       return { buffer: await downloadNode(node, kind), kind, node };
     } catch (error) {
+      // nabeestech rung 0 (ported from their decoded lib/downloadMedia.js):
+      // Baileys' own high-level downloader — the one entry their whole bot
+      // relies on. It derives the media type itself, so it can succeed where
+      // our explicit kind mapping misses (ptt audio, sticker-as-image quirks).
+      try {
+        if (typeof ctx.sock?.downloadMediaMessage === "function") {
+          const raw = await ctx.sock.downloadMediaMessage.call(ctx.sock, { message: quoted });
+          if (raw?.length) return { buffer: Buffer.isBuffer(raw) ? raw : Buffer.from(raw), kind, node };
+        }
+      } catch { /* rung failed — the ladder continues */ }
       // Quotes of a view-once arrive with the media URL and directPath
       // stripped by WhatsApp, so the direct download can only fail. The
       // ladder, in order: bytes captured on arrival → the cached
@@ -143,6 +153,14 @@ async function quotedMedia(ctx, { allowDocument = true } = {}) {
       } catch { /* last protocol below */ }
       const official = await tryOfficial(target);
       if (official) return { buffer: official, kind, node: target };
+      // nabeestech rung 0 again, on the freshest node we hold — the only
+      // downloader their bot has, ours is the safety net at the bottom.
+      try {
+        if (typeof ctx.sock?.downloadMediaMessage === "function") {
+          const raw = await ctx.sock.downloadMediaMessage.call(ctx.sock, { message: target });
+          if (raw?.length) return { buffer: Buffer.isBuffer(raw) ? raw : Buffer.from(raw), kind, node: target };
+        }
+      } catch { /* exhausted — report below */ }
       // Nothing recovered. If the bot never received this message at all (no
       // stash, no snapshot), relaying Baileys' raw "No valid media URL or
       // directPath" error is baffling — the reaction path already explains

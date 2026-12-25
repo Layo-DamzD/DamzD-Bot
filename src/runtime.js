@@ -491,6 +491,18 @@ async function handleReactionSave(deps, sock, msg) {
         const fresh2 = await refreshMediaLocation(sock, retryKey(), node);
         buffer = fresh2 ? await pull(fresh2).catch(() => null) : null;
       }
+      if (!buffer) {
+        // nabeestech rung 0 (ported from their decoded lib/downloadMedia.js):
+        // Baileys' high-level downloader — the only entry their whole bot
+        // relies on. It picks the media type itself, so it can succeed where
+        // our explicit kind mapping fails.
+        try {
+          if (typeof sock?.downloadMediaMessage === "function") {
+            const raw = await sock.downloadMediaMessage({ message: { [kind === "sticker" ? "stickerMessage" : kind + "Message"]: node } });
+            buffer = raw?.length ? (Buffer.isBuffer(raw) ? raw : Buffer.from(raw)) : null;
+          }
+        } catch { /* ladder ends below */ }
+      }
       if (!buffer) throw new Error("media retry not possible");
     }
     if (!buffer.length) throw new Error("empty media");
@@ -514,7 +526,8 @@ async function handleReactionSave(deps, sock, msg) {
     const senderRaw = String(cached?.sender || "");
     await sock.sendMessage(dmJid, {
       text: "🔓 View-once saved\n💬 Chat: " + (numberFromJid(chat) || chat.split("@")[0] || "unknown") +
-        "\n👤 Sender: " + (senderRaw ? (numberFromJid(senderRaw) || senderRaw.split("@")[0]) : "unknown")
+        "\n👤 Sender: " + (senderRaw ? (numberFromJid(senderRaw) || senderRaw.split("@")[0]) : "unknown") +
+        "\n🕒 " + new Date().toLocaleString("en-NG", { timeZone: "Africa/Lagos" })
     }).catch(() => {});
     return true;
   } catch {
