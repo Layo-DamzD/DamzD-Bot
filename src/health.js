@@ -201,7 +201,7 @@ const dashboardHtml = `<!doctype html>
         <li>Settings → <b>Linked devices</b> → Link a device</li>
         <li>Tap <b>“Link with phone number instead”</b> and type the big code above</li>
       </ol>
-      <p class="hint">Codes live about a minute — type the code on the phone within <b>30 seconds</b> of it appearing. <b>When the phone shows “Logging in…”, put it down and touch nothing on this page</b> — clicking here can cancel the login. If WhatsApp says “check if the code is correct”, the code died: tap <b>New code ↻</b> and type the new one. After 2–3 misses, rest 10 minutes (WhatsApp throttles rapid attempts).</p>
+      <p class="hint">Codes live about a minute — type the code on the phone within <b>30 seconds</b> of it appearing. <b>When the phone shows “Logging in…”, put it down and touch nothing on this page</b> — clicking here can cancel the login. If WhatsApp says “check if the code is correct”, the code died: tap <b>New code ↻</b> — it now always issues a <b>genuinely new</b> code — and type the new one within 30 seconds. After 3 fresh codes in 10 minutes the bot rests 10 minutes on its own (WhatsApp throttles rapid attempts and the daily link quota is finite) — the log below tells you when it is resting.</p>
       <div class="divider">prefer to scan a QR?</div>
       <button id="qrModeBtn" class="modebtn">Switch to QR scan mode</button>
       <p class="hint">QR mode stops the background codes that would silently kill the QR. Scanning needs a <b>second screen</b> — a laptop, a friend's phone, a cybercafé PC showing this page — because a phone cannot scan a QR on its own screen.</p>
@@ -288,17 +288,20 @@ const dashboardHtml = `<!doctype html>
       // withheld by the server, so the big box is only ever a live one.
       exp.className = "expires" + (state.pairingCodeExpired ? " dead" : "");
       exp.textContent = state.pairingCodeExpired
-        ? "the code has expired — tap New code ↻, then type the NEW code within 2 minutes"
+        ? "the code has expired — tap New code ↻, then type the NEW code within 30 seconds"
         : "no live code right now — tap Get code below; a code appears only while you are here";
       return;
     }
-    // v1.4.50: the bot now holds ONE code per socket alive instead of
-    // re-requesting every few seconds — a re-request kills the pending
-    // registration, which is what made the phone answer "check if the code
-    // is correct". The countdown follows the real 150s latch window.
-    if (age < 45) { exp.className = "expires fresh"; exp.textContent = "fresh — WhatsApp → Linked devices → Link with phone number, type it now"; }
-    else if (age < 150) { exp.className = "expires stale"; exp.textContent = "still live — type THIS code; it will not be replaced behind you"; }
-    else { exp.className = "expires dead"; exp.textContent = "expired — tap New code ↻, then type the NEW code within 2 minutes"; }
+    // v1.4.50: the bot holds ONE code per socket alive instead of re-requesting
+    // every few seconds — a re-request kills the pending registration, which
+    // is what made the phone answer "check if the code is correct".
+    // v1.4.71: the countdown follows the REAL validity window (~75s). The old
+    // 150s display kept showing a corpse the phone had already refused — with
+    // "still live — type THIS code" on it. New code ↻ now always issues a
+    // genuinely new code, so the honest countdown pairs with a real refresh.
+    if (age < 30) { exp.className = "expires fresh"; exp.textContent = "fresh — WhatsApp → Linked devices → Link with phone number, type it now"; }
+    else if (age < 75) { exp.className = "expires stale"; exp.textContent = "getting old — if WhatsApp already refused this code, tap New code ↻ for a genuinely NEW one"; }
+    else { exp.className = "expires dead"; exp.textContent = "expired — tap New code ↻, then type the NEW code within 30 seconds"; }
   }
   function updateQrAge() {
     var el = document.getElementById("qrAge");
@@ -405,8 +408,9 @@ const dashboardHtml = `<!doctype html>
           "<button class='sesscopy' data-copy='" + escapeHtml(s.pairingCode) + "'>Copy code for " + num + "</button>";
       }
       // The child's dead code is withheld server-side (pairingCode null) but
-      // its age is still reported — show the honest "expired" state.
-      if (!s.stale && !s.banned && parseInt(s.pairingCodeAgeSeconds, 10) >= 150) {
+      // its age is still reported — show the honest "expired" state (v1.4.71:
+      // 75s, the real validity window, not the 150s background latch).
+      if (!s.stale && !s.banned && parseInt(s.pairingCodeAgeSeconds, 10) >= 75) {
         return "<div class='sess'><span class='num'>" + num + "</span><span class='st warn'>code expired — tap Connect with this number again for a fresh one</span></div>";
       }
       return "<div class='sess'><span class='num'>" + num + "</span><span class='st " + (s.stale ? "warn" : "") + "'>" + (s.stale ? "restarting…" : "starting up — the pairing code lands in a few seconds…") + "</span></div>";
@@ -437,7 +441,7 @@ const dashboardHtml = `<!doctype html>
     try {
       var r = await fetch("/pairing/refresh", { method: "POST" });
       var j = await r.json();
-      if (j && j.ok && j.code) { state.pairingCode = j.code; state.pairingCodeAgeSeconds = 0; document.getElementById("code").textContent = j.code; }
+      if (j && j.ok && j.code) { state.pairingCode = j.code; state.pairingCodeAgeSeconds = (typeof j.age === "number" ? j.age : 0); document.getElementById("code").textContent = j.code; }
       else if (j && j.pending) { btn.textContent = "wait…"; }
       else if (j && j.error) { btn.textContent = j.error.slice(0, 18); setTimeout(function () { btn.textContent = "New code ↻"; }, 2500); return; }
     } catch (e) { /* the next poll will resync */ }

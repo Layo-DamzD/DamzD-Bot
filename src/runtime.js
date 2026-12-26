@@ -1047,6 +1047,19 @@ export class DamzDBot {
     this.resting = false;     // v1.4.55: stopped knocking on purpose — only a human tap wakes her
     this.graceTimer = null;   // v1.4.55: the 30-min "nobody paired" window after a handshake
     this.lastSocketAttemptAt = null; // last time start() actually knocked on WhatsApp's door
+    // v1.4.71: the socket whose handshake WhatsApp actually accepted (a QR
+    // arrived on it). A pairing code requested on a socket BEFORE its QR is
+    // born dead — the v1.4.53 field note proved it ("requesting earlier than
+    // the QR yields codes WhatsApp rejects with 'check if the code is
+    // correct'") — but only the AUTO path waited; the manual Get code / New
+    // code buttons fired into whatever socket object existed, mid-handshake
+    // or mid-recycle, and handed the owner a corpse displayed as fresh.
+    this.handshakeSock = null;
+    // v1.4.71: timestamps of genuinely NEW code requests. Three in ten
+    // minutes without a successful pairing is the rapid-attempt pattern
+    // WhatsApp answers with more dead codes — the bot now rests on the
+    // owner's behalf instead of burning the daily new-device quota.
+    this.pairingIssueTimes = [];
     this.logger = pino({ level: appConfig.logLevel });
   }
 
@@ -1086,22 +1099,54 @@ export class DamzDBot {
   // One canonical way to ask WhatsApp for a pairing code: the fixed env code
   // when configured, otherwise the stock random 8-digit one. Every caller goes
   // through here so the dashboard state (code, age, log) updates in one place.
-  async issueCode(sock, number) {
+  // v1.4.71: options.force — an explicit human tap (Get code / New code)
+  // after WhatsApp already refused the old code. The v1.4.50 latch exists to
+  // protect a registration the phone is TYPING against from background
+  // re-requests; a code the phone REJECTED is already dead server-side, and
+  // re-serving it as "fresh" for another two minutes is exactly the
+  // 'check if the code is correct' loop the owner was stuck in. Forced taps
+  // now get a genuinely NEW code (with a 12s anti-double-tap guard), while
+  // the auto path keeps the full latch.
+  async issueCode(sock, number, options = {}) {
+    const force = !!options.force;
     // Single choke point: whatever number comes in — env fallback, dashboard
     // box, refresh button — it goes out international, never local format.
     const target = normalizePairingNumber(number);
-    // THE V1.4.50 FIX — one live code per socket. Every new requestPairingCode
-    // call kills the pending registration the phone is showing (the field
-    // note from the old refresh loop proved it: "a re-request fired while the
-    // phone was showing 'Logging in…' kills the pending registration"). The
-    // QR recycles every ~20s and the auto-trigger re-requested on each cycle
-    // — every 15s right after a manual request — so a freshly delivered code
-    // was dead before the user finished typing it, and the phone answered
-    // "check if the code is correct". Now a live code on THIS socket for THIS
-    // number is handed back untouched until it truly ages out.
-    const liveAge = Date.now() - (this.pairingCodeAt || 0);
-    if (this.pairingCode && this.pairingSock === sock && this.pairingCodeTarget === target && liveAge < 150000) {
+    const now = Date.now();
+    // v1.4.71: the rapid-attempt rest. WhatsApp answers hammered pairing
+    // with more dead codes, and every extra attempt digs the hole deeper
+    // (the daily new-device quota burns too). Three fresh codes in ten
+    // minutes without a successful link = the bot stops asking for ten
+    // quiet minutes and says so honestly. Cleared the moment a pairing
+    // actually lands (connection open).
+    this.pairingIssueTimes = this.pairingIssueTimes.filter(at => now - at < 600000);
+    if (this.pairingIssueTimes.length >= 3) {
+      const restMs = 600000 - (now - this.pairingIssueTimes[0]);
+      const restMin = Math.max(1, Math.ceil(restMs / 60000));
+      const message = "pairing rest — " + this.pairingIssueTimes.length + " codes in 10 minutes, WhatsApp needs quiet before the next one. Wait ~" + restMin + " minute(s), then tap Get code ONCE and type it within 30 seconds";
+      this.logPairing(message);
+      const cooldownError = new Error(message);
+      cooldownError.cooldown = true;
+      throw cooldownError;
+    }
+    const liveAge = now - (this.pairingCodeAt || 0);
+    // THE V1.4.50 FIX — one live code per socket for the AUTO path. Every new
+    // requestPairingCode call kills the pending registration the phone is
+    // showing (the field note from the old refresh loop proved it: "a
+    // re-request fired while the phone was showing 'Logging in…' kills the
+    // pending registration"). The QR recycles every ~20s and the auto-trigger
+    // re-requested on each cycle — every 15s right after a manual request —
+    // so a freshly delivered code was dead before the user finished typing
+    // it, and the phone answered "check if the code is correct". The latch
+    // stays for that background path; forced human taps bypass it.
+    if (!force && this.pairingCode && this.pairingSock === sock && this.pairingCodeTarget === target && liveAge < 150000) {
       this.logPairing("code still live (" + Math.floor(liveAge / 1000) + "s) — re-served, NOT re-requested");
+      return this.pairingCode;
+    }
+    // Even a forced tap waits out 12s — a double-tap is still a re-request
+    // into a registration the phone may be typing against right now.
+    if (force && this.pairingCode && this.pairingSock === sock && this.pairingCodeTarget === target && liveAge < 12000) {
+      this.logPairing("code just issued (" + Math.floor(liveAge / 1000) + "s old) — still on screen, not re-requested");
       return this.pairingCode;
     }
     const ask = async () => {
@@ -1124,8 +1169,21 @@ export class DamzDBot {
     this.pairingSock = sock;
     this.pairingCodeTarget = target;
     this.lastPairingIssueAt = Date.now();
+    this.pairingIssueTimes.push(Date.now());
     this.logPairing("code " + code + " issued for +" + target + (CUSTOM_PAIRING ? " (fixed)" : ""));
     return code;
+  }
+
+  // v1.4.71: wait until the CURRENT socket has completed its handshake (a QR
+  // arrived on it). Codes requested earlier are born dead — the auto path has
+  // respected this since v1.4.53; the manual buttons now do too.
+  async waitForHandshake(ms) {
+    const deadline = Date.now() + (ms || 15000);
+    while (Date.now() < deadline && !this.stopped && !this.connected) {
+      if (this.handshakeSock && this.handshakeSock === this.sock) return true;
+      await sleep(400);
+    }
+    return this.connected || Boolean(this.handshakeSock && this.handshakeSock === this.sock);
   }
 
   status() {
@@ -1133,12 +1191,15 @@ export class DamzDBot {
       name: appConfig.name,
       ownerName: appConfig.ownerName,
       connected: this.connected,
-      // v1.4.53: a code older than the 150s latch window is DEAD — serving it
-      // as "the pairing code" made the owner type a corpse and hear "check if
-      // the code is correct". Expired codes are withheld here and flagged, so
-      // the dashboard can only ever show a code that is actually live.
-      pairingCode: (this.pairingCode && Date.now() - (this.pairingCodeAt || 0) < 150000) ? this.pairingCode : null,
-      pairingCodeExpired: !!this.pairingCode && Date.now() - (this.pairingCodeAt || 0) >= 150000,
+      // v1.4.53: a code older than the real validity window is DEAD — serving
+      // it as "the pairing code" made the owner type a corpse and hear "check
+      // if the code is correct". v1.4.71: WhatsApp codes are truly live about
+      // a minute, so the dashboard serves them for 75s — not the 150s latch
+      // (which stays only to stop BACKGROUND re-requests from killing a
+      // registration mid-typing). The big box can only ever show a code that
+      // is actually live.
+      pairingCode: (this.pairingCode && Date.now() - (this.pairingCodeAt || 0) < 75000) ? this.pairingCode : null,
+      pairingCodeExpired: !!this.pairingCode && Date.now() - (this.pairingCodeAt || 0) >= 75000,
       pairingCodeAgeSeconds: this.pairingCode ? Math.floor((Date.now() - (this.pairingCodeAt || Date.now())) / 1000) : null,
       // Seconds since WhatsApp last completed the handshake (a QR arrived).
       // Fresh value while unpaired = the 405 new-device throttle has lifted.
@@ -1333,6 +1394,9 @@ export class DamzDBot {
         this.connectRefusals = 0; // the handshake went through — throttle lifted
         this.qrString = String(update.qr);
         this.qrAt = Date.now();
+        // v1.4.71: THIS socket's handshake is now WhatsApp-accepted — codes
+        // requested on it are alive. Manual requests wait for this marker.
+        this.handshakeSock = sock;
         QRCode.toDataURL(this.qrString, { margin: 2, width: 320 })
           .then(url => { if (this.qrString === String(update.qr)) this.qrDataUrl = url; })
           .catch(() => {});
@@ -1381,6 +1445,9 @@ export class DamzDBot {
         this.pairingCodeTarget = null;
         this.pendingPairing = null;
         this.pairingTarget = null;
+        // v1.4.71: the pairing landed — the rapid-attempt rest window is over.
+        this.pairingIssueTimes = [];
+        this.handshakeSock = null;
         this.qrString = null;
         this.qrDataUrl = null;
         this.qrAt = null;
@@ -1448,10 +1515,12 @@ export class DamzDBot {
       } else if (connection === "close") {
         this.connected = false;
         // A closed socket invalidates the QR shown on the dashboard — never
-        // let the owner scan a dead one.
+        // let the owner scan a dead one. Its handshake marker dies with it:
+        // the next manual code request must wait for the fresh QR (v1.4.71).
         this.qrString = null;
         this.qrDataUrl = null;
         this.qrAt = null;
+        if (this.handshakeSock === sock) this.handshakeSock = null;
         const code = Number(
           lastDisconnect?.error?.output?.statusCode ||
           lastDisconnect?.error?.data?.statusCode ||
@@ -1611,7 +1680,9 @@ export class DamzDBot {
       // One retry rides the next QR (pendingPairing). If WhatsApp refused the
       // handshake itself (405), the close handler drops the pending request —
       // a nobody-home retry loop must never feed the throttle.
-      if (!this.connected && !this.stopped && !this.qrMode) {
+      // v1.4.71: a cooldown refusal must NOT ride the next QR — the whole
+      // point is quiet. The human taps again after the rest.
+      if (!error?.cooldown && !this.connected && !this.stopped && !this.qrMode) {
         this.pendingPairing = { target: target() };
         this.logPairing("the request was cut short — one retry rides the next QR");
       }
@@ -1708,20 +1779,34 @@ export class DamzDBot {
     }
     const sock = this.sock;
     if (!sock) return { ok: false, error: "still starting up — try again in a few seconds" };
-    // Same number and the current code is still inside the latch window?
-    // Hand it back instead of requesting again — an extra request kills the
-    // registration the phone is typing against.
+    // Same number and the code was JUST issued (12s anti-double-tap)? Hand it
+    // back instead of requesting again — an extra request kills the
+    // registration the phone is typing against. Anything older is NOT handed
+    // back anymore (v1.4.71): a code the phone already refused is dead, and
+    // re-serving it as fresh was the 'check if the code is correct' loop.
     if (digits === (this.pairingTarget || appConfig.ownerNumbers[0] || "") && this.pairingCode) {
       const age = Date.now() - (this.pairingCodeAt || 0);
-      if (age < 150000) return { ok: true, code: this.pairingCode, number: digits };
+      if (age < 12000) return { ok: true, code: this.pairingCode, number: digits, age: Math.floor(age / 1000) };
+    }
+    // v1.4.71: the v1.4.53 field note — a code requested before the socket's
+    // handshake completes is born dead ("check if the code is correct"). The
+    // auto path has waited for the QR ever since; the manual path fired into
+    // mid-handshake sockets instead. Wait up to 15s for the handshake; if it
+    // never lands, ride the next QR like every other cut-short request.
+    if (!(await this.waitForHandshake(15000))) {
+      this.pendingPairing = { target: digits };
+      return { ok: false, pending: true, error: "the handshake is still settling — your code lands with the next QR in a few seconds. If not, tap Get code once more." };
     }
     this.pairingTarget = digits;
     this.logPairing("dashboard asked for a code for +" + digits);
     try {
-      const code = await this.issueCode(sock, digits);
+      const code = await this.issueCode(sock, digits, { force: true });
       console.log("[" + appConfig.name + "] pairing code for +" + digits + ": " + code);
       return { ok: true, code, number: digits };
     } catch (error) {
+      if (error?.cooldown) {
+        return { ok: false, error: error.message };
+      }
       // Unpaired sockets recycle about once a minute; a request landing late
       // in that window gets "Connection Closed". One retry rides the next QR
       // (pendingPairing) — but never an endless background loop: a 405
@@ -1741,6 +1826,12 @@ export class DamzDBot {
 
   // Used by the dashboard's "New code" button: forces an immediate fresh
   // code on the live pairing socket instead of waiting for the next cycle.
+  // v1.4.71: "fresh" now means FRESH. The old behavior re-served the current
+  // code for 150s — so after WhatsApp refused a code with "check if the code
+  // is correct", the owner tapped New code, got the SAME corpse back with a
+  // reset countdown, typed it again, heard the same refusal. An explicit tap
+  // is a human saying the code is dead: issue a genuinely new one (12s
+  // anti-double-tap guard, cooldown rest, handshake wait included).
   async refreshPairingCode() {
     if (this.connected || this.stopped) return { ok: false, error: "already connected — no pairing needed" };
     if (this.qrMode) this.setQrMode(false, false);
@@ -1751,16 +1842,25 @@ export class DamzDBot {
     }
     const sock = this.sock;
     if (!sock || !phoneNumber) return { ok: false, error: "no active pairing socket" };
-    // A code inside the latch window is still the best one — re-requesting
-    // kills the pending registration mid-typing. Hand it back instead.
-    if (this.pairingCode && Date.now() - (this.pairingCodeAt || 0) < 150000) {
-      return { ok: true, code: this.pairingCode };
+    // A code JUST issued (12s) is still the best one — re-requesting kills
+    // the pending registration mid-typing. Hand it back with its real age.
+    if (this.pairingCode && Date.now() - (this.pairingCodeAt || 0) < 12000) {
+      return { ok: true, code: this.pairingCode, age: Math.floor((Date.now() - this.pairingCodeAt) / 1000) };
+    }
+    // v1.4.71: same handshake discipline as Get code — never ask on a socket
+    // whose handshake WhatsApp has not accepted yet (dead code, every time).
+    if (!(await this.waitForHandshake(15000))) {
+      this.pendingPairing = { target: phoneNumber };
+      return { ok: false, pending: true, error: "the handshake is still settling — a fresh code lands with the next QR in a few seconds. If not, tap New code once more." };
     }
     try {
-      const code = await this.issueCode(sock, phoneNumber);
+      const code = await this.issueCode(sock, phoneNumber, { force: true });
       console.log("[" + appConfig.name + "] manual pairing code refresh: " + code);
       return { ok: true, code };
     } catch (error) {
+      if (error?.cooldown) {
+        return { ok: false, error: error.message };
+      }
       this.pendingPairing = { target: phoneNumber };
       this.logPairing("socket recycled mid-refresh — one retry rides the next QR");
       try { sock.end(); } catch { /* already closing */ }
