@@ -1,23 +1,27 @@
 diff --git a/node_modules/baileys/lib/Socket/messages-recv.js b/node_modules/baileys/lib/Socket/messages-recv.js
-index 9452e3c..c17ae29 100644
+index 9452e3c..09e329b 100644
 --- a/node_modules/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/baileys/lib/Socket/messages-recv.js
-@@ -1314,9 +1314,20 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1314,13 +1314,31 @@ export const makeMessagesRecvSocket = (config) => {
                          // Check if this is eligible for placeholder resend (matching WA Web filters).
                          const unavailableNode = getBinaryNodeChild(node, 'unavailable');
                          const unavailableType = unavailableNode?.attrs?.type;
-+                        // DamzD patch: the fork used to also skip
-+                        // view_once_unavailable_fanout here (matching WA Web's
-+                        // privacy filter). That left the companion blind to
-+                        // view-onces entirely — no upsert, no cache, no
-+                        // recovery. This bot's whole purpose is view-once
-+                        // recovery, so view-onces are NOT excluded: the
-+                        // placeholder resend is requested, the primary phone
-+                        // re-serves the full media, and the companion's normal
-+                        // message path (messages.upsert -> stash -> lock note)
-+                        // fires. The phone still decides whether to comply
-+                        // (un-opened view-onces only), so view-once privacy is
-+                        // preserved at the source.
++                        // DamzD patch (v1.4.67): view_once_unavailable_fanout is
++                        // NOT excluded — WhatsApp's Nov 2026 protocol change
++                        // routes EVERY view-once to companions through that type
++                        // (Baileys issue #2930), so excluding it left the
++                        // companion blind to view-onces entirely: no upsert, no
++                        // cache, no recovery. The phone is asked like WA Web
++                        // asks for any other unavailable message; the phone
++                        // still decides whether to comply, so view-once privacy
++                        // is preserved at the source.
++                        // sender_drop (Restricted chat / Advanced chat privacy,
++                        // issue #3121) stays resend-excluded — the primary
++                        // phone acks the request but never answers it — but
++                        // unlike the bot/hosted types its stub still falls
++                        // through to the upsert, and the unavailable type rides
++                        // along in messageStubParameters so consumers can tell
++                        // the two walls apart (per upstream PRs #3127/#3271).
                          if (unavailableType === 'bot_unavailable_fanout' ||
 -                            unavailableType === 'hosted_unavailable_fanout' ||
 -                            unavailableType === 'view_once_unavailable_fanout') {
@@ -25,3 +29,61 @@ index 9452e3c..c17ae29 100644
                              logger.debug({ msgId: msg.key.id, unavailableType }, 'skipping placeholder resend for excluded unavailable type');
                              acked = true;
                              return sendMessageAck(node);
+                         }
++                        if (unavailableType && Array.isArray(msg.messageStubParameters) && !msg.messageStubParameters.includes(unavailableType)) {
++                            msg.messageStubParameters.push(unavailableType);
++                        }
+                         const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp);
+                         if (messageAge > PLACEHOLDER_MAX_AGE_SECONDS) {
+                             logger.debug({ msgId: msg.key.id, messageAge }, 'skipping placeholder resend for old message');
+@@ -1329,7 +1347,7 @@ export const makeMessagesRecvSocket = (config) => {
+                         }
+                         // Request the real content from the phone via placeholder resend PDO.
+                         // Upsert the CIPHERTEXT stub as a placeholder (like WA Web's processPlaceholderMsg),
+-                        // and store the requestId in stubParameters[1] so users can correlate
++                        // and store the requestId in stubParameters so users can correlate
+                         // with the incoming PDO response event.
+                         const cleanKey = {
+                             remoteJid: msg.key.remoteJid,
+@@ -1346,21 +1364,26 @@ export const makeMessagesRecvSocket = (config) => {
+                             participant: msg.participant,
+                             verifiedBizName: msg.verifiedBizName
+                         };
+-                        requestPlaceholderResend(cleanKey, msgData)
+-                            .then(requestId => {
+-                            if (requestId && requestId !== 'RESOLVED') {
+-                                logger.debug({ msgId: msg.key.id, requestId }, 'requested placeholder resend for unavailable message');
+-                                ev.emit('messages.update', [
+-                                    {
+-                                        key: msg.key,
+-                                        update: { messageStubParameters: [NO_MESSAGE_FOUND_ERROR_TEXT, requestId] }
+-                                    }
+-                                ]);
+-                            }
+-                        })
+-                            .catch(err => {
+-                            logger.warn({ err, msgId: msg.key.id }, 'failed to request placeholder resend for unavailable message');
+-                        });
++                        // sender_drop: skip the PDO entirely — the phone never
++                        // answers it for restricted chats (issue #3121), and
++                        // asking only burns protocol budget.
++                        if (unavailableType !== 'sender_drop') {
++                            requestPlaceholderResend(cleanKey, msgData)
++                                .then(requestId => {
++                                if (requestId && requestId !== 'RESOLVED') {
++                                    logger.debug({ msgId: msg.key.id, requestId }, 'requested placeholder resend for unavailable message');
++                                    ev.emit('messages.update', [
++                                        {
++                                            key: msg.key,
++                                            update: { messageStubParameters: [NO_MESSAGE_FOUND_ERROR_TEXT, unavailableType, requestId].filter(Boolean) }
++                                        }
++                                    ]);
++                                }
++                            })
++                                .catch(err => {
++                                logger.warn({ err, msgId: msg.key.id }, 'failed to request placeholder resend for unavailable message');
++                            });
++                        }
+                         acked = true;
+                         await sendMessageAck(node);
+                         // Don't return — fall through to upsertMessage so the stub is emitted

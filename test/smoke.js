@@ -1097,5 +1097,86 @@ await check("reaction to a message the bot never received notes the owner instea
   assert.equal(sent.length, 0, "reactions to ordinary messages never trigger anything");
 });
 
+// v1.4.67: the companion-class fix — sender_drop honesty and the session
+// class gate.
+
+await check("sender_drop stubs never ask the phone and say Restricted chat, not view-once", async () => {
+  setAccessMode("self");
+  sent.length = 0;
+  resendRequests.length = 0;
+  // The patched Baileys (PRs #3127/#3271 pattern) surfaces the unavailable
+  // type at messageStubParameters[1]: sender_drop means the SENDER's chat has
+  // Restricted chat (advanced privacy) on — content never travels to linked
+  // devices at all, and the phone acks resend requests but never answers.
+  const stub = {
+    key: { remoteJid: "251814620463268@lid", id: "SENDER-DROP-1", fromMe: false, participant: "251814620463268@lid" },
+    messageStubType: 16,
+    messageStubParameters: ["No message found", "sender_drop"]
+  };
+  await processMessage(deps, ownerSock, stub);
+  assert.equal(resendRequests.length, 0, "no resend request goes out for sender_drop");
+  const note = sent.map(item => item.content?.text || "").find(Boolean) || "";
+  assert.match(note, /Restricted chat/, "the owner learns the real wall");
+  assert.doesNotMatch(note, /re-serve|asked your phone|asked once/, "sender_drop never promises a re-serve");
+  // Reacting to it repeats the honest answer instead of asking the phone.
+  sent.length = 0;
+  await processMessage(deps, ownerSock, {
+    key: { remoteJid: "251814620463268@lid", fromMe: true, id: "REACT-DROP-1" },
+    message: { reactionMessage: { text: "❤️", key: { remoteJid: "251814620463268@lid", id: "SENDER-DROP-1", fromMe: false, participant: "251814620463268@lid" } } }
+  });
+  assert.equal(resendRequests.length, 0, "the reaction path never re-asks a restricted chat");
+  assert.match(firstText(), /Restricted chat/, "the reaction note says Restricted chat too");
+});
+
+await check("view-once fanout stubs keep the polite ask and drop the false promise", async () => {
+  setAccessMode("self");
+  sent.length = 0;
+  resendRequests.length = 0;
+  // A different chat jid here: the per-chat note dedup would otherwise
+  // swallow this arrival's note (the earlier withheld test filled this
+  // map's 3-minute window for the @lid chat).
+  const stub = {
+    key: { remoteJid: "2348111222233@s.whatsapp.net", id: "VIEWONCE-STUB-3", fromMe: false },
+    messageStubType: 16,
+    messageStubParameters: ["No message found", "view_once_unavailable_fanout"]
+  };
+  await processMessage(deps, ownerSock, stub);
+  assert.equal(resendRequests.length, 1, "view-once fanout still gets the one polite ask");
+  assert.equal(resendRequests[0].id, "VIEWONCE-STUB-3", "the ask targets the right id");
+  const note = sent.map(item => item.content?.text || "").find(Boolean) || "";
+  assert.match(note, /without content/, "the arrival note fires");
+  assert.match(note, /almost never re-serves/, "the note no longer promises the bytes will land");
+});
+
+await check("the session backup refuses to resurrect a foreign-class pairing", async () => {
+  const fsx = await import("node:fs");
+  const os = await import("node:os");
+  const pathx = await import("node:path");
+  const { createSessionBackup, writeCompanionClass } = await import("../src/session-backup.js");
+  const dir = fsx.mkdtempSync(pathx.join(os.tmpdir(), "damzd-class-"));
+  // A paired session that registered as web-class under an android boot:
+  // wiped, never restored — restoring it would reconnect as the old class
+  // and the view-once withholding would continue forever.
+  fsx.writeFileSync(pathx.join(dir, "creds.json"), JSON.stringify({ registered: true, encKeyPrivate: "x" }));
+  writeCompanionClass(dir, "web");
+  const backup = createSessionBackup({ sessionDirectory: dir, mongoUri: "", companionClass: "android" });
+  const outcome = await backup.restoreIfMissing();
+  assert.match(outcome, /^class-switch:web->android$/, "the outcome names the switch");
+  assert.equal(fsx.existsSync(pathx.join(dir, "creds.json")), false, "the old-class session is wiped");
+  // A matching marker survives the boot: no wipe, no re-pair.
+  fsx.mkdirSync(dir, { recursive: true });
+  fsx.writeFileSync(pathx.join(dir, "creds.json"), JSON.stringify({ registered: true, encKeyPrivate: "x" }));
+  writeCompanionClass(dir, "android");
+  const backup2 = createSessionBackup({ sessionDirectory: dir, mongoUri: "", companionClass: "android" });
+  assert.equal(await backup2.restoreIfMissing(), "disabled", "with no Mongo the matching disk session is simply kept");
+  assert.equal(fsx.existsSync(pathx.join(dir, "creds.json")), true, "the matching-class session was not touched");
+  // Switching back wipes symmetrically — the class gate has no favorite.
+  const backup3 = createSessionBackup({ sessionDirectory: dir, mongoUri: "", companionClass: "web" });
+  const outcome3 = await backup3.restoreIfMissing();
+  assert.match(outcome3, /^class-switch:android->web$/, "switching back wipes the android session too");
+  assert.equal(fsx.existsSync(pathx.join(dir, "creds.json")), false, "the android session is gone after the switch back");
+  fsx.rmSync(dir, { recursive: true, force: true });
+});
+
 memory.saveNow();
 console.log("\nAll " + passed + " checks passed. DamzD behaves like a human, runs commands, and never advertises.");

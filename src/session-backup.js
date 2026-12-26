@@ -19,6 +19,26 @@ const SAVE_DEBOUNCE_MS = 30000;
 const MAX_BACKUP_BUFFER = 64 * 1024 * 1024;
 const MONGO_COLLECTION = "session_backups";
 const BACKUP_KEY = "damzd_session";
+// v1.4.67: the companion class rides INSIDE the backup tar. The class is
+// decided by the platform the session registered with (WhatsApp's Nov 2026
+// change serves view-once content only to phone-class companions — Baileys
+// issue #2930), so a backup taken under the old class must never resurrect
+// a web-class registration after the switch. The file is one word, tars for
+// free with the session, and old backups simply lack it.
+const CLASS_MARKER_FILE = "companion-class.txt";
+
+export function readCompanionClass(sessionDirectory) {
+  try {
+    return fsSync.readFileSync(path.join(sessionDirectory, CLASS_MARKER_FILE), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function writeCompanionClass(sessionDirectory, companionClass) {
+  fsSync.mkdirSync(sessionDirectory, { recursive: true });
+  fsSync.writeFileSync(path.join(sessionDirectory, CLASS_MARKER_FILE), String(companionClass || "") + "\n");
+}
 
 function silentLogger() {
   return { warn() {}, info() {}, error() {} };
@@ -108,10 +128,16 @@ async function restoreSessionDirectory(sessionDirectory, data) {
   throw new Error("unrecognized backup shape — first bytes " + data.slice(0, 4).toString("hex") + ", " + data.length + " bytes");
 }
 
-export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {}) {
+export function createSessionBackup({ sessionDirectory, mongoUri, logger, companionClass = "android" } = {}) {
   const log = logger || silentLogger();
   const credsPath = path.join(sessionDirectory, "creds.json");
   const enabled = Boolean(String(mongoUri || "").trim());
+  // The class this boot registers a NEW pairing under. Anything stored —
+  // disk or Mongo — that paired under a different class is wiped rather
+  // than restored: WhatsApp classifies the companion at REGISTRATION time,
+  // so a web-class registration stays web-class no matter what browser
+  // string later boots advertise.
+  const wantedClass = String(companionClass || "android") === "web" ? "web" : "android";
   let client = null;
   let saveTimer = null;
   let saving = false;
@@ -142,6 +168,19 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {})
   // dashboard's pairing log, because Render's console is invisible to the
   // owner and every deploy-then-re-pair loop was undiagnosable from outside.
   async function restoreIfMissing() {
+    // Class gate FIRST — it applies whether or not Mongo is configured. A
+    // paired session that registered under a different class (a pre-marker
+    // backup reads as "") is deleted, never restored: restoring it would
+    // reconnect as the old class and the view-once withholding would
+    // continue forever. The wipe happens exactly once — the fresh pairing
+    // writes the new marker, the backup saves, and every later boot
+    // restores normally.
+    const diskClass = readCompanionClass(sessionDirectory);
+    if (diskIsPaired() && diskClass !== wantedClass) {
+      await fs.rm(sessionDirectory, { recursive: true, force: true });
+      log.warn?.("[session-backup] class switch: stored session paired as '" + (diskClass || "unknown") + "' — wiped, pairing fresh as " + wantedClass);
+      return "class-switch:" + (diskClass || "unknown") + "->" + wantedClass;
+    }
     if (!enabled) return "disabled";
     if (diskIsPaired()) return "disk-already-paired"; // the disk already holds the live session
     try {
@@ -156,6 +195,12 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {})
       if (!diskIsPaired()) {
         log.warn?.("[session-backup] restored backup still reads unpaired — pairing fresh");
         return "backup-was-unpaired";
+      }
+      const restoredClass = readCompanionClass(sessionDirectory);
+      if (restoredClass !== wantedClass) {
+        await fs.rm(sessionDirectory, { recursive: true, force: true });
+        log.warn?.("[session-backup] restored backup is a '" + (restoredClass || "unknown") + "'-class session — wiped, pairing fresh as " + wantedClass);
+        return "class-switch:" + (restoredClass || "unknown") + "->" + wantedClass + ":restored";
       }
       log.info?.("[session-backup] session restored from MongoDB — reconnecting, not re-pairing");
       return "restored";

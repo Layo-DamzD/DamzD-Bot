@@ -25,6 +25,7 @@ import { resolveJidNumber } from "./lidmap.js";
 import { getCached, cacheMessage } from "./cache.js";
 import { stashViewOnce, stashRememberMedia, stashWithheldStub, findCachedViewOnce, findViewOnceCarrier, readCachedMedia, onCapturedMedia, recentStashIds } from "./viewonce.js";
 import { connectNote } from "../commands/general.js";
+import { writeCompanionClass } from "./session-backup.js";
 
 const MAX_PROCESSED_IDS = 2000;
 
@@ -408,20 +409,26 @@ async function handleReactionSave(deps, sock, msg) {
       // debugging: tell the owner, once, in their own chat.
       const snap = getCached(target.id);
       if (snap && !snap.node) {
-        // The message DID arrive, but WhatsApp withheld the content (the
-        // linked-device view-once limitation) and the phone never re-served
-        // it. Say exactly that instead of "never reached me", and ask the
-        // phone once more — the reaction is a fresh, explicit request.
+        // The message DID arrive without content. Restricted-chat stubs
+        // (sender_drop) never re-serve — the sender's phone never encrypts
+        // for linked devices at all — so no request goes out for them.
+        // Everything else gets one forced ask; the reaction is a fresh,
+        // explicit request.
+        const restrictedStub = snap.restricted === true;
+        if (!restrictedStub) {
+          await requestWithheldContent(sock, target, "reaction", { force: true });
+          scheduleWithheldRetries(sock, target, "reaction");
+        }
         if (msg.key.fromMe || isOwnerNumber(numberFromJid(String(msg.key.participant || chat)))) {
           const own = numberFromJid(String(sock?.user?.id || ""));
           if (own) {
             sock.sendMessage(own + "@s.whatsapp.net", {
-              text: "👀 That message reached me, but WhatsApp withheld its content and your phone never re-served it — opened or expired view-onces never do. I asked once more; if it stays quiet, ask the sender to resend it now. (id …" + String(target.id).slice(-10) + ")"
+              text: restrictedStub
+                ? "🔒 That message reached me as a notification only — the sender's chat has Restricted chat (advanced privacy) on, so its content never travels to linked devices at all. Nothing can pull it: ask them to resend as normal media or turn the setting off. (id …" + String(target.id).slice(-10) + ")"
+                : "👀 That message reached me, but WhatsApp withheld its content — linked-device view-once withholding, and the phone almost never re-serves view-onces. I asked once more; if it stays quiet, ask the sender to resend it now. (id …" + String(target.id).slice(-10) + ")"
             }).catch(() => {});
           }
         }
-        await requestWithheldContent(sock, target, "reaction", { force: true });
-        scheduleWithheldRetries(sock, target, "reaction");
         return false;
       }
       const neverSeen = !snap;
@@ -550,7 +557,7 @@ async function handleReactionSave(deps, sock, msg) {
     try {
       const ownerJid = String(appConfig.ownerNumbers[0] || "").replace(/\D/g, "");
       if (owner && ownerJid) {
-        await sock.sendMessage(ownerJid + "@s.whatsapp.net", { text: "That view-once could not be pulled back — WhatsApp refused to re-serve the media, so it is likely too old now. Ask the sender to send it again and react fast." });
+        await sock.sendMessage(ownerJid + "@s.whatsapp.net", { text: "That view-once could not be pulled back — the bytes never reached this device and the phone does not re-serve view-onces. Ask the sender to send it again; I will catch a fresh one." });
       }
     } catch { /* never break message processing */ }
     return true; // consumed: a known target that failed must not fall through
@@ -558,21 +565,48 @@ async function handleReactionSave(deps, sock, msg) {
 }
 
 // Content-withheld arrivals: WhatsApp hands linked devices (companions) some
-// messages — most famously view-onces — as an id WITHOUT any content, the
-// "unavailable fanout". The old flow dropped them everywhere: recordActivity
-// and processMessage both bail on the missing `message` field, so nothing was
-// cached and a later reaction honestly said "never reached me" for a message
-// that DID arrive (Render logs of 22 Nov prove it: an upsert line for the id,
-// no media line, then "never reached me"). WhatsApp Web's own answer is the
-// placeholder resend — ask the phone to re-serve the content. Un-opened
-// view-onces re-serve within seconds; opened or expired ones never do (the
-// one-serving model). The phone still decides, so privacy is preserved.
+// messages — most famously view-onces since its Nov 2026 protocol change —
+// as an id WITHOUT any content, the "unavailable fanout". The old flow
+// dropped them everywhere: recordActivity and processMessage both bail on
+// the missing `message` field, so nothing was cached and a later reaction
+// honestly said "never reached me" for a message that DID arrive (Render
+// logs of 22 Nov prove it: an upsert line for the id, no media line, then
+// "never reached me"). WhatsApp Web's own answer is the placeholder resend —
+// ask the phone to re-serve the content. For ordinary unavailable messages
+// the phone complies; for view-onces it almost never does (Baileys issue
+// #2930 — the real cure is the phone-class companion above, which gets the
+// content delivered directly and never lands in this path). The phone still
+// decides, so privacy is preserved at the source either way.
 // v1.4.49: the owner's Atlas cluster URI as a built-in fallback. The Render
 // env panel became unreachable (account access lost), and without a URI the
 // session backup silently no-ops — every deploy would re-pair and eventually
 // burn through WhatsApp's new-device limit. MONGODB_URI / MONGO_URL still win
 // whenever they are set again.
 const BUILTIN_MONGO_URI = "mongodb+srv://oluwalayomi2011_db_user:GCMs9F5XnFFGO4ri@cluster0.imyhbqy.mongodb.net/damzd";
+
+// v1.4.67: THE companion-class switch — the actual fix for "the phone never
+// re-serves my view-onces". WhatsApp's Nov 2026 protocol change (Baileys
+// issue #2930) withholds view-once content from every companion that
+// registered as a WEB-class device — and this bot paired as
+// Browsers.ubuntu("Chrome"), the classic web class. The arrival is then just
+// the view_once_unavailable_fanout stub (an id, no content), and the primary
+// phone refuses the placeholder-resend for view-onces exactly like it
+// refuses it for WhatsApp Web — no ladder on this side of the protocol can
+// ever win. The one path that works, confirmed in the issue by sessions
+// running an Android-phone browser: register the companion as a PHONE-class
+// device. In Baileys that is any browser triplet whose SECOND element is
+// "Android" (validate-connection maps it to PlatformType.ANDROID_PHONE).
+// WhatsApp then serves view-once media to the bot the way it serves it to a
+// second phone, and the whole withheld-stub dance becomes the rare fallback
+// it should have been. This costs ONE deliberate re-pair — the session
+// backup's class gate wipes any old-class session so the switch is clean —
+// and COMPANION_CLASS=web rolls everything back.
+// Known caveats (issue #2782): WhatsApp BUSINESS accounts reject phone-class
+// linking ("you can only link to another WhatsApp Business app"); personal
+// accounts are unaffected.
+const COMPANION_CLASS = String(process.env.COMPANION_CLASS || "android").trim().toLowerCase() === "web"
+  ? "web"
+  : "android";
 
 const withheldRequested = new Map(); // id -> ts: one resend request per id
 const withheldNoted = new Map();     // chat -> ts: owner notes, one per 3 min
@@ -724,11 +758,22 @@ async function handleWithheldArrival(sock, msg) {
   // ("No message found"). Real messages always carry `message`.
   const key = msg?.key;
   const stubParams = String(msg?.messageStubParameters?.[0] || "");
+  // The patched Baileys rides the unavailable type in stubParameters[1]
+  // (sender_drop / view_once_unavailable_fanout) — the two reasons content
+  // can be absent behave completely differently, so they must not be
+  // conflated anymore.
+  const stubType = String(msg?.messageStubParameters?.[1] || "");
   const isStub = (!msg?.message && Boolean(key?.id)) || stubParams.includes("No message found");
   if (!isStub) return false;
   const jid = String(key?.remoteJid || "");
   if (!jid || jid === "status@broadcast" || jid.endsWith("@newsletter")) return false;
   const id = String(key.id);
+  // Restricted chat (Advanced chat privacy) — issue #3121: the SENDER's
+  // phone never encrypts for linked devices at all, the primary phone acks
+  // the resend request but never answers it, and WhatsApp Web / whatsmeow /
+  // mautrix all refuse to ask. No request, no retries, no view-once stash
+  // marker — just the cached stub and one honest note.
+  const restricted = stubType === "sender_drop";
   // Cache the stub so reactions and Ggs see "arrived, content withheld"
   // instead of "never reached me". A later re-serve with the same id
   // overwrites this record with the real content.
@@ -736,15 +781,21 @@ async function handleWithheldArrival(sock, msg) {
     cacheMessage(id, {
       jid,
       sender: key.participant ? String(key.participant) : jid,
-      text: "[content withheld by WhatsApp — re-requested from the phone]",
-      node: null
+      text: restricted ? "[content withheld — sender's chat is phone-only (Restricted chat)]" : "[content withheld by WhatsApp — re-requested from the phone]",
+      node: null,
+      restricted
     });
   } catch { /* caching must never break processing */ }
-  // The view-once stash also records the marker, so a .ggs during the
-  // re-serve window reports "bytes expected" instead of "dead end".
-  try { stashWithheldStub(msg); } catch { /* passive tracking */ }
-  const requested = await requestWithheldContent(sock, key, "arrival");
-  if (requested) scheduleWithheldRetries(sock, key, "arrival");
+  let requested = false;
+  if (restricted) {
+    console.log("[" + appConfig.name + "] content withheld for id=…" + id.slice(-10) + " — sender_drop (Restricted chat): no request sent");
+  } else {
+    // The view-once stash also records the marker, so a .ggs during the
+    // re-serve window reports "bytes expected" instead of "dead end".
+    try { stashWithheldStub(msg); } catch { /* passive tracking */ }
+    requested = await requestWithheldContent(sock, key, "arrival");
+    if (requested) scheduleWithheldRetries(sock, key, "arrival");
+  }
   const now = Date.now();
   if (requested && now - (withheldNoted.get(jid) || 0) > 3 * 60 * 1000) {
     withheldNoted.set(jid, now);
@@ -752,7 +803,18 @@ async function handleWithheldArrival(sock, msg) {
       const own = numberFromJid(String(sock?.user?.id || ""));
       if (own) {
         sock.sendMessage(own + "@s.whatsapp.net", {
-          text: "👀 A view-once from " + withheldWho(jid) + " arrived without content — WhatsApp now withholds view-onces from linked devices. I asked your phone to re-serve it: if it is still un-opened, the saved copy lands here in seconds; if not, ask the sender to resend. (id …" + id.slice(-10) + ")"
+          text: "👀 A view-once from " + withheldWho(jid) + " arrived without content — WhatsApp now withholds view-onces from linked devices, and the phone almost never re-serves them. I asked once anyway; if nothing lands in the next minute, ask the sender to resend it now. (id …" + id.slice(-10) + ")"
+        }).catch(() => {});
+      }
+    } catch { /* notes must never break processing */ }
+  }
+  if (restricted && now - (withheldNoted.get("r:" + jid) || 0) > 3 * 60 * 1000) {
+    withheldNoted.set("r:" + jid, now);
+    try {
+      const own = numberFromJid(String(sock?.user?.id || ""));
+      if (own) {
+        sock.sendMessage(own + "@s.whatsapp.net", {
+          text: "🔒 A message from " + withheldWho(jid) + " reached me as a notification only — that chat has Restricted chat (advanced privacy) on, so its content never travels to linked devices at all, view-once or not. Nothing can pull it: ask the sender to resend it as normal media or turn that setting off for your chat. (id …" + id.slice(-10) + ")"
         }).catch(() => {});
       }
     } catch { /* notes must never break processing */ }
@@ -1165,6 +1227,7 @@ export class DamzDBot {
         this.sessionBackup = createSessionBackup({
           sessionDirectory,
           mongoUri: String(process.env.MONGODB_URI || process.env.MONGO_URL || BUILTIN_MONGO_URI),
+          companionClass: COMPANION_CLASS,
           logger: this.logger
         });
       } catch { // backup must never block a boot
@@ -1204,7 +1267,11 @@ export class DamzDBot {
     const sock = makeWASocket({
       version,
       auth: state,
-      browser: Browsers.ubuntu("Chrome"),
+      // v1.4.67: android = phone-class companion (browser[1] === "Android" maps
+      // to PlatformType.ANDROID_PHONE at registration) — the class WhatsApp
+      // serves view-once content to. COMPANION_CLASS=web restores the old
+      // ubuntu/web behavior for rollback.
+      browser: COMPANION_CLASS === "web" ? Browsers.ubuntu("Chrome") : Browsers.android("Chrome"),
       logger: this.logger,
       markOnlineOnConnect: false,
       syncFullHistory: false
@@ -1301,6 +1368,12 @@ export class DamzDBot {
         this.qrAt = null;
         const ownNumber = numberFromJid(sock.user?.id || "");
         if (ownNumber) addRuntimeOwner(ownNumber);
+        // Stamp the companion class into the session directory: the backup
+        // tars it along, and future boots read it to decide whether a stored
+        // session may be restored (the class gate in session-backup.js).
+        try { writeCompanionClass(sessionDirectory, COMPANION_CLASS); } catch { /* best-effort */ }
+        this.logPairing("companion class: " + COMPANION_CLASS +
+          (COMPANION_CLASS === "android" ? " (phone-class — view-onces arrive with content)" : " (web-class — view-onces withheld)"));
         console.log("[" + appConfig.name + "] connected as " + (sock.user?.id || "unknown"));
         // Every stable connection announces: the picture goes first, then the
         // connect note as ONE unbroken message, straight to the owner's own

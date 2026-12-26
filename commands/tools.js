@@ -172,9 +172,16 @@ async function quotedMedia(ctx, { allowDocument = true } = {}) {
         throw new Error("that message never reached me — WhatsApp does not re-deliver missed media, whether I was restarting, re-pairing, or the network never handed it over, so there is no snapshot to pull. Ask the sender to resend it now; watch for my 🔒 note in your own chat, then react or reply Ggs. (Recent ids remembered: " + (recentStashIds(3).map(x => "…" + x).join("  ") || "none") + ".)");
       }
       if (!snapEntry.node) {
-        // The message DID arrive but arrived content-less (the linked-device
-        // view-once limitation) and the phone never re-served it. Say so.
-        throw new Error("that message reached me, but WhatsApp withheld its content — the linked-device view-once limitation. I asked your phone to re-serve it when it arrived: un-opened view-onces land in seconds, opened or expired ones never do. Ask the sender to resend it now; watch for my 🔒 note, then react or reply Ggs.");
+        // The message DID arrive but arrived content-less. Two different
+        // walls, two honest answers: a Restricted-chat stub (sender_drop)
+        // never carries content to linked devices at all, while the
+        // view-once withholding reaches phone-class companions directly —
+        // on this session this path is the rare fallback, and the phone
+        // does not re-serve view-onces.
+        if (snapEntry.restricted === true) {
+          throw new Error("that chat has Restricted chat (advanced privacy) on — its content never travels to linked devices at all, so there is nothing for me to pull. Ask the sender to resend it as normal media or turn that setting off.");
+        }
+        throw new Error("that message reached me, but WhatsApp withheld its content — the linked-device view-once limitation, and the phone does not re-serve view-onces. Ask the sender to resend it now; watch for my 🔒 note, then react or reply Ggs.");
       }
       throw error;
     }

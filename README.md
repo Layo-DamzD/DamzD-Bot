@@ -13,6 +13,17 @@ Most free WhatsApp bots staple an advertisement onto every single message. DamzD
 - 🧰 **Full toolkit** — 200 commands across 13 sections: downloads, AI, news, games, group management, stickers, privacy tools and more — every fake-screenshot generator removed.
 - 🔒 **Private by default** — self mode: only you (the owner) can use it. Flip to public with one command if you want.
 
+## View-once saving — how it works, and the one-time re-pair
+
+Since WhatsApp's **November 2026 protocol change**, view-once photos and videos are withheld from every "web-class" linked device at the **server** level (Baileys issue #2930) — WhatsApp Web cannot open them either, and the phone refuses to re-serve them when asked. A bot that pairs as a web-class device only ever receives an empty notification for a view-once; no download ladder and no "ask the phone" trick can recover what never arrived.
+
+DamzD therefore pairs as a **phone-class companion** (`COMPANION_CLASS=android`, the default): WhatsApp then delivers view-once media to the bot the same way it delivers it to a second phone, the bytes are captured on arrival (before anyone opens them), and auto-save / a reaction / the `Ggs` reply all work off the local copy.
+
+What that costs you: **one deliberate re-pair**. The bot detects that its stored session was registered under the old web class, wipes it (a backup stays in MongoDB until the new pairing saves over it), and issues a fresh QR / pairing code. Scan once and you are done — every deploy after that reconnects from backup as before.
+
+- If the bot still reports "withheld" for a specific contact, their chat has **Restricted chat** (advanced privacy) on — WhatsApp never delivers those chats to *any* linked device, and the bot now says exactly that instead of promising a recovery it cannot do (Baileys issue #3121).
+- WhatsApp **Business** accounts reject phone-class linking ("you can only link to another WhatsApp Business app") — set `COMPANION_CLASS=web` to roll back to the old behavior.
+
 ## Requirements
 
 - Node.js **20.9+**
@@ -148,6 +159,7 @@ How it works: each extra WhatsApp is a separate isolated child process with its 
 | `GROQ_API_KEY` | *(empty)* | free AI key, recommended |
 | `OPENROUTER_API_KEY` | *(empty)* | optional backup |
 | `PHOTOROOM_API_KEY` | *(empty)* | enables `.removebg` |
+| `COMPANION_CLASS` | android | `android` = phone-class companion (view-once content arrives; needs one re-pair when switched), `web` = old behavior |
 | `PUTER_AUTH_TOKEN` | *(empty)* | real Claude/GPT/Gemini brains; comma-separated tokens rotate round-robin |
 
 ## Development
