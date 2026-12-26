@@ -604,6 +604,18 @@ const BUILTIN_MONGO_URI = "mongodb+srv://oluwalayomi2011_db_user:GCMs9F5XnFFGO4r
 // Known caveats (issue #2782): WhatsApp BUSINESS accounts reject phone-class
 // linking ("you can only link to another WhatsApp Business app"); personal
 // accounts are unaffected.
+// v1.4.72: that switch is what broke pairing. The companion_hello iq inside
+// requestPairingCode derived its identity (companion_platform_id /
+// companion_platform_display) from the SAME browser array: under the android
+// triplet it advertised id 9 (OTHER_WEB_CLIENT) and the display
+// "Android (Chrome)" — and WhatsApp refuses those pairing sessions at code
+// entry with "Couldn't link device / check the phone number" (WhiskeySockets
+// #3210; OpenWA #1666 for the device-name variant). The vendored Baileys now
+// carries getPairingCodePlatform: the pairing hello ALWAYS presents a
+// standard desktop Chrome ("Chrome (Mac OS)"), while the registration node
+// keeps the android class — the two messages are independent, and the
+// registration is what decides view-once serving. Pairing works again and
+// the view-once win is kept.
 const COMPANION_CLASS = String(process.env.COMPANION_CLASS || "android").trim().toLowerCase() === "web"
   ? "web"
   : "android";
@@ -1350,6 +1362,11 @@ export class DamzDBot {
       // to PlatformType.ANDROID_PHONE at registration) — the class WhatsApp
       // serves view-once content to. COMPANION_CLASS=web restores the old
       // ubuntu/web behavior for rollback.
+      // v1.4.72: the same triplet used to leak "Android (Chrome)" + platform
+      // id 9 into the pairing-code hello and WhatsApp refused every code; the
+      // vendored patch now presents a standard desktop Chrome identity in
+      // companion_hello (getPairingCodePlatform) while this class still rules
+      // the registration — so pairing and view-once no longer fight.
       browser: COMPANION_CLASS === "web" ? Browsers.ubuntu("Chrome") : Browsers.android("Chrome"),
       logger: this.logger,
       markOnlineOnConnect: false,
