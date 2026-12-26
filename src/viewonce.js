@@ -62,13 +62,19 @@ function stashMediaNode(msg, node, kind, wasViewOnce) {
   const stanzaId = String(msg?.key?.id || "");
   if (!chat || !stanzaId) return false;
   const key = chat + "|" + stanzaId;
+  // v1.4.65: a re-serve arrives as a fresh upsert for an id this stash may
+  // already hold as a withheld stub. If the phone re-served an opened or
+  // un-wrapped shape, the view-once flag is gone from the message itself —
+  // carry the stub's wasViewOnce forward so the auto-save gate still fires.
+  // (The old code replaced the entry wholesale and the marker was lost.)
+  const prior = stash.get(key);
   const entry = {
     node,
     kind,
     at: Date.now(),
     sender: normalizeJid(String(msg?.key?.participant || "")),
     fromMe: Boolean(msg?.key?.fromMe),
-    wasViewOnce: Boolean(wasViewOnce)
+    wasViewOnce: Boolean(wasViewOnce) || Boolean(prior?.wasViewOnce)
   };
   stash.set(key, entry);
   prune();
