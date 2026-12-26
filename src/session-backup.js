@@ -38,11 +38,17 @@ export function isPairedCredsFile(credsPath) {
 async function tarDirectory(sessionDirectory) {
   const parent = path.dirname(sessionDirectory);
   const name = path.basename(sessionDirectory);
+  // v1.4.66: THE re-pair killer, found. execFile decodes stdout as UTF-8 text
+  // by default, and tar's output is binary gzip — every non-UTF-8 byte came
+  // back as U+FFFD, so gzip's 1f 8b magic was stored as 1f ef-bf-bd and the
+  // blob was dead on arrival. v1.4.61's round-trip never saw it because both
+  // legs of the trip were equally mangled. "buffer" keeps stdout raw bytes.
   const { stdout } = await runFile("tar", ["czf", "-", "-C", parent, name], {
+    encoding: "buffer",
     maxBuffer: MAX_BACKUP_BUFFER,
     timeout: 60000
   });
-  return Buffer.from(stdout);
+  return stdout;
 }
 
 async function untarDirectory(sessionDirectory, buffer) {
@@ -172,6 +178,14 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger } = {})
         // v1.4.59: this skip used to be SILENT — an over-cap session meant
         // the Mongo doc stayed stale forever and nobody could see why.
         log.warn?.("[session-backup] save skipped: " + data.length + " bytes (empty or over the cap)");
+        return false;
+      }
+      // v1.4.66: a gzip tar always starts 1f 8b. If it does not, something
+      // mangled the bytes between tar and here — refuse to store a blob the
+      // next boot can never read, whatever the mangler turns out to be.
+      if (!(data[0] === 0x1f && data[1] === 0x8b)) {
+        log.warn?.("[session-backup] save refused: blob does not start with gzip magic (" +
+          data.slice(0, 4).toString("hex") + ") — the next restore could never read this");
         return false;
       }
       const col = await collection();
