@@ -128,7 +128,7 @@ async function restoreSessionDirectory(sessionDirectory, data) {
   throw new Error("unrecognized backup shape — first bytes " + data.slice(0, 4).toString("hex") + ", " + data.length + " bytes");
 }
 
-export function createSessionBackup({ sessionDirectory, mongoUri, logger, companionClass = "android" } = {}) {
+export function createSessionBackup({ sessionDirectory, mongoUri, logger, companionClass = "android", onSave } = {}) {
   const log = logger || silentLogger();
   const credsPath = path.join(sessionDirectory, "creds.json");
   const enabled = Boolean(String(mongoUri || "").trim());
@@ -140,9 +140,23 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger, compan
   const wantedClass = String(companionClass || "android") === "web" ? "web" : "android";
   let client = null;
   let saveTimer = null;
-  let saving = false;
+  let saveChain = Promise.resolve();
   let dirty = false;
   let warned = false;
+  let retriesLeft = 8;
+  let retryTimer = null;
+  let lastBytes = 0;
+  // v1.4.68: the owner spent weeks re-pairing on every deploy without ever
+  // seeing WHY — the Mongo writes failed silently (wrong UTF-8 layer, then
+  // whatever else) and nothing on the dashboard ever said so. onSave reports
+  // STATE CHANGES only: the first success per boot, the first failure, and
+  // the recovery after a failure. The runtime pipes it into the pairing log.
+  let reported = null; // null | true | false
+  function report(ok, payload = {}) {
+    if (reported === ok) return;
+    reported = ok;
+    try { onSave?.({ ok, bytes: payload.bytes ?? lastBytes, reason: payload.reason || "" }); } catch { /* reporting must never break a save */ }
+  }
 
   async function collection() {
     if (!client) {
@@ -213,16 +227,27 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger, compan
     }
   }
 
-  async function flush() {
-    if (!enabled || saving) return false;
+  // v1.4.68: every save funnels through ONE serialized chain. The debounced
+  // scheduleSave, the 5-minute autosave and the SIGTERM flush can never
+  // collide anymore — the old `saving` flag silently DROPPED any flush that
+  // arrived mid-save (exactly the save that mattered on a deploy) — and
+  // flush() stays awaitable for the shutdown path.
+  function flush() {
+    if (!enabled) return Promise.resolve(false);
+    const run = saveChain.then(() => saveOnce()).catch(() => false);
+    saveChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async function saveOnce() {
     if (!diskIsPaired()) return false; // never overwrite a good backup with an unpaired dir
-    saving = true;
     try {
       const data = await tarDirectory(sessionDirectory);
       if (!data.length || data.length > MAX_BACKUP_BUFFER) {
         // v1.4.59: this skip used to be SILENT — an over-cap session meant
         // the Mongo doc stayed stale forever and nobody could see why.
         log.warn?.("[session-backup] save skipped: " + data.length + " bytes (empty or over the cap)");
+        report(false, { reason: "tar is empty or over the cap (" + data.length + " bytes)" });
         return false;
       }
       // v1.4.66: a gzip tar always starts 1f 8b. If it does not, something
@@ -231,6 +256,7 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger, compan
       if (!(data[0] === 0x1f && data[1] === 0x8b)) {
         log.warn?.("[session-backup] save refused: blob does not start with gzip magic (" +
           data.slice(0, 4).toString("hex") + ") — the next restore could never read this");
+        report(false, { reason: "blob lost its gzip magic — bytes were mangled" });
         return false;
       }
       const col = await collection();
@@ -250,18 +276,37 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger, compan
       if (!stored || !stored.equals(data)) {
         log.warn?.("[session-backup] save VERIFICATION FAILED — stored bytes differ (" +
           (stored ? stored.length : 0) + " vs " + data.length + "); the next restore will not trust this doc");
+        report(false, { reason: "round trip verification failed — stored bytes differ" });
         return false;
       }
       dirty = false;
+      retriesLeft = 8;
+      lastBytes = data.length;
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      report(true, { bytes: data.length });
       return true;
     } catch (error) {
+      const message = String(error?.message || error).slice(0, 160);
       if (!warned) {
         warned = true;
-        log.warn?.("[session-backup] save skipped: " + String(error?.message || error).slice(0, 160));
+        log.warn?.("[session-backup] save failed: " + message);
       }
+      // v1.4.68: a failed save used to sit idle until the next 5-minute
+      // autosave — and a deploy landing inside that window ate the pairing
+      // and forced another scan. Retry with room to breathe; the cap keeps
+      // an unreachable Atlas (network access, wrong URI) from hammering
+      // forever. A later creds.update re-arms everything anyway.
+      if (dirty && retriesLeft > 0) {
+        retriesLeft -= 1;
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void flush().catch(() => {});
+        }, 20000);
+        if (retryTimer.unref) retryTimer.unref();
+      }
+      report(false, { reason: message });
       return false;
-    } finally {
-      saving = false;
     }
   }
 

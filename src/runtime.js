@@ -1066,6 +1066,23 @@ export class DamzDBot {
     if (this.pairingLog.length > 8) this.pairingLog.shift();
   }
 
+  // v1.4.68: the backup's save outcomes surface in the pairing log. The owner
+  // spent weeks re-pairing on every deploy without ever seeing WHY — the
+  // Mongo writes failed silently and nothing on the dashboard ever said so.
+  // One line per state change (first success of this boot, first failure, and
+  // recovery after a failure), never a line per save.
+  noteBackupSave(event) {
+    if (event?.ok) {
+      if (this.backupSaveLogged) return;
+      this.backupSaveLogged = true;
+      this.logPairing("session saved to MongoDB (" + Math.round((event.bytes || 0) / 1024) + " KB) — deploys reconnect now, no re-scan");
+    } else if (!this.backupFailLogged) {
+      this.backupFailLogged = true;
+      this.backupSaveLogged = false; // a later recovery may log again
+      this.logPairing("session save FAILED: " + String(event?.reason || "unknown").slice(0, 90) + " — deploys will re-pair while saves fail (Atlas network access / MONGODB_URI)");
+    }
+  }
+
   // One canonical way to ask WhatsApp for a pairing code: the fixed env code
   // when configured, otherwise the stock random 8-digit one. Every caller goes
   // through here so the dashboard state (code, age, log) updates in one place.
@@ -1228,6 +1245,7 @@ export class DamzDBot {
           sessionDirectory,
           mongoUri: String(process.env.MONGODB_URI || process.env.MONGO_URL || BUILTIN_MONGO_URI),
           companionClass: COMPANION_CLASS,
+          onSave: event => this.noteBackupSave(event),
           logger: this.logger
         });
       } catch { // backup must never block a boot
@@ -1374,6 +1392,14 @@ export class DamzDBot {
         try { writeCompanionClass(sessionDirectory, COMPANION_CLASS); } catch { /* best-effort */ }
         this.logPairing("companion class: " + COMPANION_CLASS +
           (COMPANION_CLASS === "android" ? " (phone-class — view-onces arrive with content)" : " (web-class — view-onces withheld)"));
+        // v1.4.68: the pairing must land in MongoDB within seconds, not on
+        // the 30s debounce or the 5-minute autosave — a deploy or crash
+        // inside that window used to eat a fresh pairing and force another
+        // scan, and WhatsApp caps new-device linkings per day. creds.json is
+        // written by saveCreds on creds.update; six seconds is safely after.
+        setTimeout(() => {
+          void this.sessionBackup?.flush?.();
+        }, 6000);
         console.log("[" + appConfig.name + "] connected as " + (sock.user?.id || "unknown"));
         // Every stable connection announces: the picture goes first, then the
         // connect note as ONE unbroken message, straight to the owner's own

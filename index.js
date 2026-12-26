@@ -8,7 +8,7 @@ import { JsonStore } from "./src/store.js";
 import { loadCommands, buildLookup } from "./src/loader.js";
 import { DamzDBot } from "./src/runtime.js";
 import { startHealthServer } from "./src/health.js";
-import { initActivityStore, initMessageStore } from "./src/cache.js";
+import { initActivityStore, initMessageStore, flushMessages, flushActivity } from "./src/cache.js";
 import { initViewOnceStore } from "./src/viewonce.js";
 import { SessionManager } from "./src/sessions.js";
 
@@ -46,6 +46,30 @@ async function main() {
 
   const bot = new DamzDBot({ commands, lookup, memory, store });
 
+  // v1.4.68: Render stops deploys with SIGTERM. The old handler called
+  // process.exit() immediately, so any creds change inside the 30s save
+  // debounce died with the process — right after pairing that meant another
+  // scan. Flush the session backup and the persistent caches first, with a
+  // hard 6s cap so a stuck Mongo connection can never delay the deploy.
+  let shuttingDown = false;
+  const shutdown = async signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log("[" + config.name + "] " + signal + " — flushing session backup before exit...");
+    try {
+      await Promise.race([
+        Promise.allSettled([
+          bot.sessionBackup?.flush?.() ?? Promise.resolve(false),
+          Promise.resolve().then(() => flushMessages()),
+          Promise.resolve().then(() => flushActivity())
+        ]),
+        new Promise(resolve => setTimeout(resolve, 6000))
+      ]);
+    } catch { /* never block the exit */ }
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+
   if (childMode) {
     const statusFile = process.env.DAMZD_STATUS_FILE;
     const writeStatus = () => {
@@ -59,6 +83,9 @@ async function main() {
     };
     writeStatus();
     setInterval(writeStatus, 3000);
+    // Children are stopped with SIGTERM by the session manager (stopAll) —
+    // they must flush their own Mongo backup before dying too.
+    process.on("SIGTERM", () => void shutdown("SIGTERM"));
     console.log("[" + config.name + "] child session for +" + (config.ownerNumbers[0] || "?") + " starting with " + commands.length + " commands, access mode: " + config.accessMode);
   } else {
     const sessions = new SessionManager({
@@ -69,10 +96,11 @@ async function main() {
     sessions.load();
     bot.sessions = sessions; // .ban/.unban can stop or revive a connected friend's bot from chat
     startHealthServer(bot, config.port, sessions);
-    // Render stops deploys with SIGTERM — take the children down cleanly too.
+    // Render stops deploys with SIGTERM — children get a moment to flush
+    // their own backups, then the parent flushes and exits (shutdown above).
     process.on("SIGTERM", () => {
       sessions.stopAll();
-      process.exit(0);
+      void shutdown("SIGTERM");
     });
     console.log("[" + config.name + "] starting with " + commands.length + " commands, access mode: " + config.accessMode);
   }
