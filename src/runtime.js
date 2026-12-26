@@ -1072,6 +1072,9 @@ export class DamzDBot {
     // WhatsApp answers with more dead codes — the bot now rests on the
     // owner's behalf instead of burning the daily new-device quota.
     this.pairingIssueTimes = [];
+    // v1.4.73: the one-time number/QR guidance (see issueCode) — reset when a
+    // pairing actually lands so a future failure streak says it again.
+    this.pairingHelpLogged = false;
     this.logger = pino({ level: appConfig.logLevel });
   }
 
@@ -1183,6 +1186,18 @@ export class DamzDBot {
     this.lastPairingIssueAt = Date.now();
     this.pairingIssueTimes.push(Date.now());
     this.logPairing("code " + code + " issued for +" + target + (CUSTOM_PAIRING ? " (fixed)" : ""));
+    // v1.4.73: two fresh codes in a row that the phone refuses at entry is
+    // NOT a freshness problem anymore — the server accepts the hello (it
+    // would surface here otherwise) and the code is seconds old. What refuses
+    // then is the phone-side check: the number the code is bound to is not
+    // the WhatsApp account on that phone, or its linked-devices list is full
+    // (4 companions max — weeks of re-pairings can leave stale entries), or
+    // the account is pairing-throttled from earlier attempts. Say it ONCE,
+    // concretely, before the owner burns the third code on the same loop.
+    if (this.pairingIssueTimes.length >= 2 && !this.pairingHelpLogged && !this.connected) {
+      this.pairingHelpLogged = true;
+      this.logPairing("2 codes refused — is +" + target + " the account on the phone (Settings→profile)? Linked devices full (4 max)? Or scan the QR instead");
+    }
     return code;
   }
 
@@ -1464,6 +1479,7 @@ export class DamzDBot {
         this.pairingTarget = null;
         // v1.4.71: the pairing landed — the rapid-attempt rest window is over.
         this.pairingIssueTimes = [];
+        this.pairingHelpLogged = false; // v1.4.73: guidance can fire again next time it is true
         this.handshakeSock = null;
         this.qrString = null;
         this.qrDataUrl = null;

@@ -201,6 +201,7 @@ const dashboardHtml = `<!doctype html>
         <li>Settings → <b>Linked devices</b> → Link a device</li>
         <li>Tap <b>“Link with phone number instead”</b> and type the big code above</li>
       </ol>
+      <p class="hint">WhatsApp refuses a code at entry — even a seconds-old one — when <b>the number above is not the WhatsApp account on that phone</b> (verify: WhatsApp → Settings → tap your profile) or when its <b>Linked devices list is full</b> — 4 slots max, so remove stale entries from previous pairings first. If both check out and it still refuses, the account may be pairing-throttled: leave it quiet for a while, or switch to QR scan below.</p>
       <p class="hint">Codes live about a minute — type the code on the phone within <b>30 seconds</b> of it appearing. <b>When the phone shows “Logging in…”, put it down and touch nothing on this page</b> — clicking here can cancel the login. If WhatsApp says “check if the code is correct”, the code died: tap <b>New code ↻</b> — it now always issues a <b>genuinely new</b> code — and type the new one within 30 seconds. After 3 fresh codes in 10 minutes the bot rests 10 minutes on its own (WhatsApp throttles rapid attempts and the daily link quota is finite) — the log below tells you when it is resting.</p>
       <div class="divider">prefer to scan a QR?</div>
       <button id="qrModeBtn" class="modebtn">Switch to QR scan mode</button>

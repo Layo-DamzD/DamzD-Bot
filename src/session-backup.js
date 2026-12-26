@@ -40,6 +40,40 @@ export function writeCompanionClass(sessionDirectory, companionClass) {
   fsSync.writeFileSync(path.join(sessionDirectory, CLASS_MARKER_FILE), String(companionClass || "") + "\n");
 }
 
+// v1.4.73: WHO a stored session belonged to. The phone-side pairing refusal
+// ("check the phone number is correct on your device") fires when the code is
+// bound to a number the phone's WhatsApp account does not carry — and the
+// number a code binds to is whatever sits in the dashboard's Get-code box.
+// The stored backup records the number the bot last PAIRED under, so the
+// restore surfaces it in the pairing log and a stale/wrong number becomes
+// visible on the dashboard instead of living only inside Atlas. Reads only;
+// never throws — a backup without creds.json simply reports nothing.
+export function readStoredSessionIdentity(sessionDirectory) {
+  try {
+    const creds = JSON.parse(fsSync.readFileSync(path.join(sessionDirectory, "creds.json"), "utf8"));
+    const jid = String(creds?.me?.id || "");
+    const digits = jid.split("@")[0].replace(/\D/g, "");
+    if (!digits) return null;
+    return {
+      number: digits,
+      platform: String(creds?.platform || "") || null,
+      registered: creds?.registered === true
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Appends " (last paired as +<digits>)" to a restore outcome when the session
+// directory currently holds a paired creds.json. The dashboard pairing log
+// already prints every outcome verbatim, so this is how the old number gets
+// in front of the owner. No identity → the outcome passes through untouched.
+function outcomeWithStoredIdentity(sessionDirectory, outcome) {
+  const identity = readStoredSessionIdentity(sessionDirectory);
+  if (!identity) return outcome;
+  return outcome + " (last paired as +" + identity.number + ")";
+}
+
 function silentLogger() {
   return { warn() {}, info() {}, error() {} };
 }
@@ -250,6 +284,10 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger, compan
     // restores normally.
     const diskClass = readCompanionClass(sessionDirectory);
     if (diskIsPaired() && diskClass !== wantedClass) {
+      // v1.4.73: the identity is logged to the console before the wipe — the
+      // outcome string itself stays exact (the smoke suite asserts it).
+      const diskIdentity = readStoredSessionIdentity(sessionDirectory);
+      if (diskIdentity) log.warn?.("[session-backup] the wiped " + diskClass + "-class session was paired as +" + diskIdentity.number);
       await fs.rm(sessionDirectory, { recursive: true, force: true });
       log.warn?.("[session-backup] class switch: stored session paired as '" + (diskClass || "unknown") + "' — wiped, pairing fresh as " + wantedClass);
       return "class-switch:" + (diskClass || "unknown") + "->" + wantedClass;
@@ -270,13 +308,16 @@ export function createSessionBackup({ sessionDirectory, mongoUri, logger, compan
         return "backup-was-unpaired";
       }
       const restoredClass = readCompanionClass(sessionDirectory);
+      // v1.4.73: read WHO the restored session belongs to BEFORE any wipe —
+      // once the directory is gone the number is unrecoverable without Atlas.
+      const storedIdentity = outcomeWithStoredIdentity(sessionDirectory, "");
       if (restoredClass !== wantedClass) {
         await fs.rm(sessionDirectory, { recursive: true, force: true });
         log.warn?.("[session-backup] restored backup is a '" + (restoredClass || "unknown") + "'-class session — wiped, pairing fresh as " + wantedClass);
-        return "class-switch:" + (restoredClass || "unknown") + "->" + wantedClass + ":restored";
+        return "class-switch:" + (restoredClass || "unknown") + "->" + wantedClass + ":restored" + storedIdentity;
       }
       log.info?.("[session-backup] session restored from MongoDB — reconnecting, not re-pairing");
-      return "restored";
+      return "restored" + storedIdentity;
     } catch (error) {
       if (!warned) {
         warned = true;
