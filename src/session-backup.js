@@ -71,19 +71,77 @@ async function tarDirectory(sessionDirectory) {
   return stdout;
 }
 
+// v1.4.70: THE BOOT CRASH KILLER, found. The restore pipes the Mongo blob
+// into tar through the child's stdin — and child stdin is a Socket. Two ways
+// for tar to die MID-STREAM with bytes still queued on stdin:
+//   1. The saved blob is gzip but the flag was "xf": GNU tar refuses to
+//      auto-detect compression on a PIPE ("tar: Archive is compressed. Use
+//      -z option") and exits before reading a single data byte — so this
+//      fired on every boot whose backup exceeded the 64KB pipe buffer, even
+//      when the backup itself was perfectly healthy. (v1.4.59's "xf accepts
+//      gzip" is true for files, false for stdin — restores only ever worked
+//      by accident, through the gunzip fallback below.)
+//   2. A genuinely corrupt / truncated body: the decompressor dies partway.
+// Either way the pending stdin writes fail with EPIPE on that socket, and
+// without a listener there Node throws "Unhandled 'error' event on Socket"
+// and the whole bot dies ~2 seconds after the dashboard comes up: the Render
+// restart loop of 26 Dec. (v1.4.69 guarded stdout/stderr, but this EPIPE
+// lived on the tar pipe.) A failed pipe into a dead tar is a FAILED RESTORE,
+// never a fatal event: swallow it here and let the execFile callback deliver
+// the real error to the fallback ladder in restoreSessionDirectory.
+function extractTar(parent, blob, shape) {
+  return new Promise((resolve, reject) => {
+    // Match the flag to the blob's magic — never rely on stdin auto-detect.
+    const args = shape === "gzip" ? ["xzf", "-", "-C", parent] : ["xf", "-", "-C", parent];
+    const child = execFile("tar", args, { maxBuffer: MAX_BACKUP_BUFFER, timeout: 60000 }, error => {
+      if (error) reject(error); else resolve();
+    });
+    child.stdin?.on?.("error", () => {});
+    child.stdin?.end?.(blob);
+  });
+}
+
+// The shapes GNU tar's plain "xf" can decompress on its own (it reads the
+// magic to pick the decompressor). Anything else never reaches tar at all —
+// tar would die mid-stream on it and a restore attempt is pointless anyway.
+const COMPRESSION_MAGICS = [
+  { bytes: [0x1f, 0x8b], name: "gzip" },
+  { bytes: [0x42, 0x5a, 0x68], name: "bzip2" },             // "BZh"
+  { bytes: [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], name: "xz" },
+  { bytes: [0x28, 0xb5, 0x2f, 0xfd], name: "zstd" }
+];
+
+function detectArchiveShape(buffer) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) return "empty";
+  if (looksLikeTar(buffer)) return "tar";
+  for (const magic of COMPRESSION_MAGICS) {
+    if (buffer.length >= magic.bytes.length && magic.bytes.every((byte, index) => buffer[index] === byte)) {
+      return magic.name;
+    }
+  }
+  return "unknown";
+}
+
 async function untarDirectory(sessionDirectory, buffer) {
   const parent = path.dirname(sessionDirectory);
   await fs.mkdir(sessionDirectory, { recursive: true });
-  // v1.4.59: auto-detect the compression ("xf", not "xzf"). The stored blob
-  // predates the gzip save format — "xzf" died with "not in gzip format" on
-  // every boot, the restore never succeeded, and every deploy re-paired.
-  // GNU tar's "xf" accepts gzip and plain tar alike.
-  await new Promise((resolve, reject) => {
-    const child = execFile("tar", ["xf", "-", "-C", parent], { maxBuffer: MAX_BACKUP_BUFFER, timeout: 60000 }, error => {
-      if (error) reject(error); else resolve();
-    });
-    child.stdin.end(buffer);
-  });
+  // v1.4.59: auto-detect the compression ("x?" matching the magic, never a
+  // bare "xzf"). The stored blob predates the gzip save format — "xzf" died
+  // with "not in gzip format" on every boot, the restore never succeeded,
+  // and every deploy re-paired.
+  // v1.4.70: the flag now comes from the blob's own magic (extractTar) —
+  // GNU tar does NOT auto-detect compression on a pipe, so "xf" on the
+  // gzip save died instantly ("Use -z option") with stdin still full: the
+  // EPIPE boot crash. And a blob that is neither tar nor a compression tar
+  // understands is rejected HERE, before any tar is spawned — the mangled
+  // 25-Dec doc (gzip magic beaten into U+FFFD) can never come near the
+  // pipe again.
+  const shape = detectArchiveShape(buffer);
+  if (shape === "empty" || shape === "unknown") {
+    throw new Error("backup blob is neither tar nor a compression tar reads (" + shape +
+      ", first bytes " + buffer.slice(0, 4).toString("hex") + ", " + buffer.length + " bytes)");
+  }
+  await extractTar(parent, buffer, shape);
 }
 
 function looksLikeTar(buffer) {
@@ -97,7 +155,10 @@ function looksLikeTar(buffer) {
 // rest of the auth directory regenerates). If nothing fits, the error names
 // the blob's first bytes and size, so the pairing log says exactly what is
 // stored instead of a bare tar complaint.
-async function restoreSessionDirectory(sessionDirectory, data) {
+// v1.4.70: exported for the regression harness (scripts/test-v170.mjs) —
+// the crash of 26 Dec lived inside this ladder and nothing could reach it
+// from outside. Exporting keeps the exact boot path testable.
+export async function restoreSessionDirectory(sessionDirectory, data) {
   try {
     await untarDirectory(sessionDirectory, data);
     return;
@@ -108,12 +169,10 @@ async function restoreSessionDirectory(sessionDirectory, data) {
   if (looksLikeTar(blob)) {
     const parent = path.dirname(sessionDirectory);
     await fs.mkdir(sessionDirectory, { recursive: true });
-    await new Promise((resolve, reject) => {
-      const child = execFile("tar", ["xf", "-", "-C", parent], { maxBuffer: MAX_BACKUP_BUFFER, timeout: 60000 }, error => {
-        if (error) reject(error); else resolve();
-      });
-      child.stdin.end(blob);
-    });
+    // v1.4.70: same stdin discipline as the primary path — a gunzipped tar
+    // that dies mid-extraction must end the restore, not the process. The
+    // shape here is always plain tar (post-gunzip), so "xf".
+    await extractTar(parent, blob, "tar");
     return;
   }
   if (blob.length && blob[0] === 0x7b) {

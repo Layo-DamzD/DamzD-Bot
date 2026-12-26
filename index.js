@@ -19,6 +19,37 @@ const directory = path.dirname(fileURLToPath(import.meta.url));
 process.stdout?.on?.("error", () => {});
 process.stderr?.on?.("error", () => {});
 
+// v1.4.70: the same discipline for every other peer that can vanish
+// mid-write — a dead child's stdin (the tar restore of a corrupt backup
+// blob: the boot crash loop of 26 Dec), a half-closed socket. Node turns an
+// unhandled 'error' event on any Socket into a process death, and one dead
+// pipe must never take the whole bot down again. Only the dead-peer error
+// family is swallowed — anything else keeps Node's default semantics:
+// log the full stack and exit non-zero, exactly like an unguarded crash.
+const DEAD_PEER_CODES = new Set(["EPIPE", "ECONNRESET", "ERR_STREAM_DESTROYED", "ERR_STREAM_WRITE_AFTER_END"]);
+function deadPeerCode(error) {
+  return error && typeof error === "object" && DEAD_PEER_CODES.has(error.code) ? error.code : null;
+}
+process.on("uncaughtException", error => {
+  const code = deadPeerCode(error);
+  if (code) {
+    console.error("[" + config.name + "] survived a dead-peer " + code + " (" + String(error.message || "").slice(0, 80) + ") — carrying on");
+    return;
+  }
+  console.error("Fatal:", error?.stack || String(error));
+  process.exit(1);
+});
+process.on("unhandledRejection", reason => {
+  const error = reason instanceof Error ? reason : new Error(String(reason));
+  const code = deadPeerCode(error);
+  if (code) {
+    console.error("[" + config.name + "] survived a dead-peer rejection " + code + " (" + String(error.message || "").slice(0, 80) + ") — carrying on");
+    return;
+  }
+  console.error("Unhandled rejection:", error?.stack || String(error));
+  process.exit(1);
+});
+
 // Child mode: this process IS one extra connected WhatsApp (spawned by the
 // session manager). It runs the exact same bot with its own env — own auth,
 // own data, own owner — and reports state through a status file instead of a
