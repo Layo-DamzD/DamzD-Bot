@@ -14,6 +14,11 @@ import { SessionManager } from "./src/sessions.js";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 
+// A closed log pipe (a supervisor, `| head`, log rotation) must never kill
+// the bot — a failed write to stdout is a lost log line, not a fatal event.
+process.stdout?.on?.("error", () => {});
+process.stderr?.on?.("error", () => {});
+
 // Child mode: this process IS one extra connected WhatsApp (spawned by the
 // session manager). It runs the exact same bot with its own env — own auth,
 // own data, own owner — and reports state through a status file instead of a
